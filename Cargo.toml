@@ -1,6 +1,6 @@
 [package]
 name = "sib-mrs"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "Лёгкий нативный музыкальный плеер на Rust (iced + rodio) с локальной библиотекой и веб-плеерами через WebView2"
 license = "MIT"

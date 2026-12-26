@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Точка входа музыкального плеера `SiB-MRS`.
 //!
 //! Здесь собираются модули приложения и запускается цикл событий `iced`
