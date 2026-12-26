@@ -1,0 +1,8 @@
+/target
+/cache
+config.toml
+*.pdb
+.DS_Store
+Thumbs.db
+/themes/custom_web.css
+!/themes/*.toml

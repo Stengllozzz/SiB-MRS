@@ -1,0 +1,10 @@
+background = "#000000"
+surface = "#121214"
+text = "#FFFFFF"
+text_muted = "#8E8E93"
+accent = "#0A84FF"
+border = "#242428"
+border_color = "#242428"
+border_width = 1.0
+border_radius = 16.0
+font_size = 14.0

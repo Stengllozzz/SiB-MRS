@@ -1,0 +1,61 @@
+[package]
+name = "sib-mrs"
+version = "1.0.0"
+edition = "2024"
+description = "Лёгкий нативный музыкальный плеер на Rust (iced + rodio) с локальной библиотекой и веб-плеерами через WebView2"
+license = "MIT"
+authors = ["SiB-MRS contributors"]
+
+[dependencies]
+# Стандартный рендеринг iced с поддержкой SVG-иконок и Canvas для цветовой палитры.
+iced = { version = "0.13", features = ["tokio", "svg", "image", "advanced", "canvas"] }
+# Аудиодвижок с декодерами Symphonia для MP3, FLAC, OGG и WAV.
+rodio = { version = "0.20", default-features = false, features = ["symphonia-all"] }
+# Чтение метаданных и тегов музыкальных файлов.
+lofty = "0.22"
+# Нативный диалог выбора папки.
+rfd = "0.15"
+# Сериализация и чтение настроек в формате TOML.
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+# Событийное отслеживание изменений файлов тем для живого hot-reload.
+notify = "7"
+# HTTP-клиент для загрузки обложек и потокового воспроизведения.
+reqwest = { version = "0.12", features = ["blocking", "rustls-tls"], default-features = false }
+# Фоновое выполнение блокирующих сетевых запросов вне потока UI и broadcast для медиа-событий.
+tokio = { version = "1", features = ["rt", "sync"] }
+# Встроенный системный WebView2 для онлайн-плееров (Яндекс Музыка, VK Музыка, Spotify).
+wry = "0.47"
+# Лёгкое дочернее окно для размещения WebView2.
+tao = "0.30"
+# Иконка в системном трее и контекстное меню.
+tray-icon = "0.19"
+# Системные медиа-кнопки (наушники, клавиатура) и оверлей ОС (SMTC / MPRIS).
+souvlaki = "0.7"
+# Отображение статуса воспроизведения в Discord (Rich Presence).
+discord-rich-presence = "0.2"
+# Декодирование встроенного логотипа приложения (окно, трей и интерфейс).
+image = { version = "0.25", default-features = false, features = ["png"] }
+# Разбор и проверка адресов встроенного веб-плеера.
+url = "2"
+# Распаковка встроенных расширений браузера (AdGuard, VK Styles) в профиль WebView2.
+zip = { version = "2", default-features = false, features = ["deflate"] }
+# Кодирование пользовательского CSS для передачи в подпроцесс веб-плеера.
+base64 = "0.22"
+
+# Прямая работа с профилем WebView2 для загрузки встроенных расширений Chromium.
+# Версии зафиксированы по Cargo.lock от wry 0.47, чтобы не создавать дубликаты.
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "=0.33.0"
+windows = "=0.58.0"
+
+[build-dependencies]
+# Сборка многоразмерного ICO из PNG и встраивание ресурсов Windows в .exe.
+ico = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
