@@ -105,11 +105,14 @@ fn main() {
         return;
     }
 
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
     let ico_path_str = ico_path.to_string_lossy();
     let compile_result = winresource::WindowsResource::new()
         .set_icon(ico_path_str.as_ref())
         .set("FileDescription", "SiB-MRS")
         .set("ProductName", "SiB-MRS")
+        .set("FileVersion", &version)
+        .set("ProductVersion", &version)
         .set("LegalCopyright", "SiB-MRS")
         .set_manifest(WINDOWS_MANIFEST)
         .compile();

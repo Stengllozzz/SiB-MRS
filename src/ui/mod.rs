@@ -37,7 +37,7 @@ use crate::audio::{spawn_audio, AudioCommand, AudioEvent, AudioHandle};
 use crate::cache;
 use crate::config::{
     custom_web_css_path, ensure_custom_web_css, load_themes, normalize_hex_color, parse_hex,
-    parse_hex_or, AppConfig, ThemeConfig, CONFIG_PATH, CUSTOM_WEB_CSS_FILE, THEMES_DIR,
+    parse_hex_or, themes_dir, AppConfig, ThemeConfig, CUSTOM_WEB_CSS_FILE,
     WINDOW_EFFECT_GLASS, WINDOW_EFFECT_NONE, WINDOW_HEIGHT_MAX, WINDOW_HEIGHT_MIN, WINDOW_OPACITY_DEFAULT,
     WINDOW_OPACITY_MAX, WINDOW_OPACITY_MIN, WINDOW_WIDTH_MAX, WINDOW_WIDTH_MIN,
 };
@@ -1342,13 +1342,13 @@ impl Default for App {
 impl App {
     pub fn new() -> Self {
         let audio = spawn_audio();
-        let mut config = AppConfig::load_or_create(CONFIG_PATH);
+        let mut config = AppConfig::load_or_create(crate::config::config_path());
         // Применяем сохранённую форму кнопок и значков до первой отрисовки.
         set_button_shape(&config.button_shape);
         // Создаём `themes/custom_web.css` с шаблонным комментарием, если файла ещё нет.
-        ensure_custom_web_css(THEMES_DIR);
+        ensure_custom_web_css(themes_dir());
         // `load_themes` также создаёт в `themes/` все пять встроенных тем, если их нет.
-        let themes = load_themes(THEMES_DIR);
+        let themes = load_themes(themes_dir());
         if !themes.contains_key(&config.theme) {
             config.theme = fallback_theme_name(&themes);
         }
@@ -1659,7 +1659,7 @@ impl App {
             "sib-mrs-themes-watcher",
             iced::stream::channel(16, |mut output| async move {
                 let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ThemeWatchKind>();
-                let watch_dir = PathBuf::from(THEMES_DIR);
+                let watch_dir = themes_dir();
                 if let Err(error) = std::fs::create_dir_all(&watch_dir) {
                     eprintln!("Не удалось создать папку тем для наблюдения: {error}");
                     return;
@@ -3034,7 +3034,7 @@ impl App {
     }
 
     fn save_config(&mut self) {
-        match self.config.save(CONFIG_PATH) {
+        match self.config.save(crate::config::config_path()) {
             Ok(()) => {
                 // Успешная запись фиксирует и текущий размер окна.
                 self.window_size_dirty = false;
@@ -3053,9 +3053,9 @@ impl App {
     /// версию до следующего события сохранения. Удалённую тему заменяем
     /// ближайшей доступной (приоритет — `dark`).
     fn reload_themes(&mut self) {
-        let mut themes = load_themes(THEMES_DIR);
+        let mut themes = load_themes(themes_dir());
         let active = self.config.theme.clone();
-        let active_exists = PathBuf::from(THEMES_DIR)
+        let active_exists = themes_dir()
             .join(format!("{active}.toml"))
             .exists();
         if !themes.contains_key(&active) && active_exists {
@@ -3225,7 +3225,7 @@ impl App {
             return;
         }
         // Если файл удалён, отправляем пустой CSS — стили страницы очищаются.
-        let css = std::fs::read_to_string(custom_web_css_path(THEMES_DIR)).unwrap_or_default();
+        let css = std::fs::read_to_string(custom_web_css_path(themes_dir())).unwrap_or_default();
         let command = format!("CSS:{}", BASE64.encode(css.as_bytes()));
         // Ошибку доставки CSS не показываем баннером, чтобы не мешать плееру.
         let _ = self.try_web_command(&command);
@@ -5990,7 +5990,7 @@ impl App {
         self.track_details_open = false;
         self.track_details_anim = None;
         // Гарантированно фиксируем громкость и остальные настройки перед закрытием.
-        let _ = self.config.save(CONFIG_PATH);
+        let _ = self.config.save(crate::config::config_path());
         // Закрываем веб-плеер, чтобы WebView2 не оставался в памяти после выхода.
         self.stop_web_player();
         self.discord.shutdown();
@@ -7755,7 +7755,7 @@ fn web_css_event_is_relevant(event: &notify::Event) -> bool {
 
 /// Открывает папку `themes/` в Проводнике Windows или системном файловом менеджере.
 fn open_themes_folder() -> std::io::Result<()> {
-    let dir = PathBuf::from(THEMES_DIR);
+    let dir = themes_dir();
     std::fs::create_dir_all(&dir)?;
     // Используем обычный абсолютный путь без `\\?\`-префикса, который не понимает Проводник.
     let target = if dir.is_absolute() {
@@ -7780,8 +7780,8 @@ fn open_themes_folder() -> std::io::Result<()> {
 /// Открывает `themes/custom_web.css` в системном текстовом редакторе,
 /// предварительно создав файл с шаблонным комментарием, если его ещё нет.
 fn open_web_css_editor() -> std::io::Result<()> {
-    ensure_custom_web_css(THEMES_DIR);
-    let path = custom_web_css_path(THEMES_DIR);
+    ensure_custom_web_css(themes_dir());
+    let path = custom_web_css_path(themes_dir());
     let target = if path.is_absolute() {
         path
     } else {

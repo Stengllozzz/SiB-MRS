@@ -24,14 +24,34 @@ jobs:
       - name: Build release
         run: cargo build --release --locked
 
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe',
+            "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw 'ISCC.exe не найден после установки Inno Setup' }
+          & $iscc "/DMyAppVersion=$version" "installer\SiB-MRS.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Сборка установщика завершилась с кодом $LASTEXITCODE" }
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: sib-mrs-windows-x64
-          path: target/release/sib-mrs.exe
+          path: |
+            target/release/sib-mrs.exe
+            dist/SiB-MRS-Setup-*-x64.exe
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/sib-mrs.exe
+          files: |
+            target/release/sib-mrs.exe
+            dist/SiB-MRS-Setup-*-x64.exe
           generate_release_notes: true

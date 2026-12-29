@@ -624,7 +624,7 @@ const CUSTOM_CSS_STYLE_ID: &str = "sib-mrs-custom-css";
 /// При ошибке чтения возвращает пустую строку — плеер продолжает работать без стилей.
 #[cfg(target_os = "windows")]
 fn read_custom_web_css() -> String {
-    let path = crate::config::custom_web_css_path(crate::config::THEMES_DIR);
+    let path = crate::config::custom_web_css_path(crate::config::themes_dir());
     std::fs::read_to_string(path).unwrap_or_default()
 }
 

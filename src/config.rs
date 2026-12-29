@@ -8,12 +8,127 @@ use std::path::{Path, PathBuf};
 use iced::Color;
 use serde::{Deserialize, Serialize};
 
-/// Путь к основному файлу конфигурации.
-pub const CONFIG_PATH: &str = "config.toml";
-/// Папка с пользовательскими темами.
-pub const THEMES_DIR: &str = "themes";
+/// Имя папки пользовательских данных приложения.
+const APP_DATA_DIR_NAME: &str = "SiB-MRS";
+/// Имя основного файла конфигурации.
+const CONFIG_FILE_NAME: &str = "config.toml";
+/// Имя папки с пользовательскими темами.
+const THEMES_DIR_NAME: &str = "themes";
 /// Имя файла пользовательского CSS для встроенных веб-плееров.
 pub const CUSTOM_WEB_CSS_FILE: &str = "custom_web.css";
+
+/// Возвращает папку пользовательских данных приложения.
+/// В Windows это `%APPDATA%\SiB-MRS`, на других системах — `~/.config/sib-mrs`
+/// (или `$XDG_CONFIG_HOME/sib-mrs`). Если переменные окружения недоступны,
+/// данные сохраняются в текущей папке.
+pub fn app_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(dir) = std::env::var_os("APPDATA").filter(|value| !value.is_empty()) {
+            return PathBuf::from(dir).join(APP_DATA_DIR_NAME);
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
+            return PathBuf::from(profile)
+                .join("AppData")
+                .join("Roaming")
+                .join(APP_DATA_DIR_NAME);
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+            return PathBuf::from(dir).join("sib-mrs");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+            return PathBuf::from(home).join(".config").join("sib-mrs");
+        }
+    }
+    PathBuf::from(".")
+}
+
+/// Полный путь к основному файлу конфигурации.
+pub fn config_path() -> PathBuf {
+    app_data_dir().join(CONFIG_FILE_NAME)
+}
+
+/// Полный путь к папке с пользовательскими темами.
+pub fn themes_dir() -> PathBuf {
+    app_data_dir().join(THEMES_DIR_NAME)
+}
+
+/// Переносит старый `config.toml` (и папку `themes/`) из папки рядом с exe,
+/// текущей рабочей папки или рабочего стола в `%APPDATA%\SiB-MRS`, если там
+/// ещё нет конфигурации. Исходные файлы не удаляются.
+pub fn migrate_legacy_data() {
+    let target_config = config_path();
+    if target_config.exists() {
+        return;
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
+            let profile = PathBuf::from(profile);
+            candidates.push(profile.join("Desktop"));
+            if let Some(one_drive) = std::env::var_os("OneDrive").filter(|value| !value.is_empty()) {
+                candidates.push(PathBuf::from(one_drive).join("Desktop"));
+            }
+        }
+    }
+
+    let Some(source_config) = candidates
+        .iter()
+        .map(|dir| dir.join(CONFIG_FILE_NAME))
+        .find(|path| path.is_file() && *path != target_config)
+    else {
+        return;
+    };
+    if let Some(parent) = target_config.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    if fs::copy(&source_config, &target_config).is_err() {
+        return;
+    }
+
+    // Копируем пользовательские темы и CSS из папки рядом со старым конфигом.
+    let Some(legacy_base) = source_config.parent() else {
+        return;
+    };
+    let legacy_themes = legacy_base.join(THEMES_DIR_NAME);
+    let target_themes = themes_dir();
+    if !legacy_themes.is_dir() || target_themes.exists() {
+        return;
+    }
+    if fs::create_dir_all(&target_themes).is_err() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(&legacy_themes) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_supported = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("toml") || ext.eq_ignore_ascii_case("css"));
+        if path.is_file() && is_supported {
+            if let Some(name) = path.file_name() {
+                let _ = fs::copy(&path, target_themes.join(name));
+            }
+        }
+    }
+}
 
 /// Шаблонный комментарий для только что созданного `themes/custom_web.css`.
 const CUSTOM_WEB_CSS_TEMPLATE: &str = "\
@@ -222,6 +337,12 @@ impl AppConfig {
 
     /// Сохраняет конфиг в TOML-файл.
     pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
         let content = toml::to_string_pretty(self)
             .map_err(|error| io::Error::new(io::ErrorKind::Other, error))?;
         fs::write(path, content)

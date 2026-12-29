@@ -10,8 +10,39 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::models::Track;
 
+/// Возвращает корневую папку кэша приложения.
+/// В Windows это `%LOCALAPPDATA%\SiB-MRS\cache`, на других системах —
+/// `~/.cache/sib-mrs` (или `$XDG_CACHE_HOME/sib-mrs`).
+fn cache_root_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+            return PathBuf::from(dir).join("SiB-MRS").join("cache");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()) {
+            return PathBuf::from(profile)
+                .join("AppData")
+                .join("Local")
+                .join("SiB-MRS")
+                .join("cache");
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|value| !value.is_empty()) {
+            return PathBuf::from(dir).join("sib-mrs").join("cache");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+            return PathBuf::from(home).join(".cache").join("sib-mrs").join("cache");
+        }
+    }
+    PathBuf::from("cache")
+}
+
 /// Папка с миниатюрами обложек.
-pub const COVER_CACHE_DIR: &str = "cache/covers";
+pub fn cover_cache_dir() -> PathBuf {
+    cache_root_dir().join("covers")
+}
 
 /// Формирует безопасное имя файла (без расширения) по источнику и ID трека.
 pub fn track_key(track: &Track) -> String {
@@ -31,7 +62,7 @@ pub fn track_key(track: &Track) -> String {
 
 /// Путь к файлу кэша обложки трека.
 pub fn cover_cache_path(track: &Track) -> PathBuf {
-    Path::new(COVER_CACHE_DIR).join(format!("{}.img", track_key(track)))
+    cover_cache_dir().join(format!("{}.img", track_key(track)))
 }
 
 /// Читает сохранённую обложку трека, если она есть и является изображением.
@@ -80,16 +111,16 @@ pub fn looks_like_image(bytes: &[u8]) -> bool {
 
 /// Суммарный размер файлов кэша обложек в байтах.
 pub fn cache_size_bytes() -> u64 {
-    dir_size(Path::new(COVER_CACHE_DIR))
+    dir_size(&cover_cache_dir())
 }
 
-/// Полностью очищает папку `cache/covers`.
+/// Полностью очищает папку кэша обложек.
 pub fn clear_cache() -> Result<(), String> {
-    let path = Path::new(COVER_CACHE_DIR);
+    let path = cover_cache_dir();
     if !path.exists() {
         return Ok(());
     }
-    match fs::remove_dir_all(path) {
+    match fs::remove_dir_all(&path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!(

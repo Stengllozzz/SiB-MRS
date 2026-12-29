@@ -39,8 +39,11 @@ fn main() -> iced::Result {
         }
     }
 
+    // Переносим старый конфиг и темы в папку пользовательских данных,
+    // если они остались рядом с исполняемым файлом или на рабочем столе.
+    config::migrate_legacy_data();
     // Восстанавливаем сохранённый пользователем размер окна из конфигурации.
-    let window_config = config::AppConfig::load_or_create(config::CONFIG_PATH);
+    let window_config = config::AppConfig::load_or_create(config::config_path());
     let mut window = iced::window::Settings::default();
     window.size = iced::Size::new(window_config.window_width, window_config.window_height);
     // Окно должно оставаться непрозрачным: `transparent = true` в winit на Windows

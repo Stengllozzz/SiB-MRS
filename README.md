@@ -6,7 +6,7 @@
 
 - Локальная музыкальная библиотека: форматы MP3, FLAC, OGG и WAV.
 - Встроенный веб-плеер для «Яндекс Музыки», «VK Музыки» и Spotify на базе WebView2, с расширениями AdGuard (блокировка рекламы) и VK Styles (оформление VK Музыки).
-- Темы оформления с Hot-Reload (dark, oled, light, catppuccin, nord) и пользовательский CSS для веб-плееров (`themes/custom_web.css`).
+- Темы оформления с Hot-Reload (dark, oled, light, catppuccin, nord) и пользовательский CSS для веб-плееров (`%APPDATA%\SiB-MRS\themes\custom_web.css`).
 - Плавная смена оформления при выборе темы, акцента, эффекта окна и hot-reload тем: фон, панели, текст, акцент, границы и градиент перетекают с ease-in-out ≈ 0.4 с, а кадры запрашиваются только во время анимации.
 - Гибкие настройки: sidebar mode (full / compact / hidden), ui density, window_effect (none / glass), window_opacity и volume.
 - Системный трей, управление с медиа-клавиатуры и через SMTC, а также Discord Rich Presence (только для локальной музыки).
@@ -16,6 +16,18 @@
 
 - Windows: WebView2 Runtime (обычно предустановлен в Windows 11, в Windows 10 может потребоваться установка).
 - Rust toolchain 1.85+ (edition 2024).
+
+## Установка
+
+Готовый установщик `SiB-MRS-Setup-<версия>-x64.exe` прикрепляется к релизам на GitHub. Он устанавливает программу в `C:\Program Files\SiB-MRS` (папку можно изменить), создаёт ярлыки и позволяет сразу запустить плеер после установки.
+
+Пользовательские данные хранятся отдельно от папки установки:
+
+- `%APPDATA%\SiB-MRS\config.toml` — настройки приложения;
+- `%APPDATA%\SiB-MRS\themes\` — темы оформления и `custom_web.css`;
+- `%LOCALAPPDATA%\SiB-MRS\cache\covers\` — кэш обложек.
+
+При первом запуске старый `config.toml` и папка `themes/` автоматически копируются из папки с `sib-mrs.exe`, текущей рабочей папки или рабочего стола в `%APPDATA%\SiB-MRS`, если там ещё нет конфигурации.
 
 ## Запуск
 
@@ -28,6 +40,14 @@ cargo build --release
 ```
 
 Готовый бинарник: `target/release/sib-mrs.exe`.
+
+Для сборки установщика нужен [Inno Setup 6.3+](https://jrsoftware.org/isinfo.php):
+
+```powershell
+iscc installer\SiB-MRS.iss
+```
+
+Готовый установщик появится в `dist/SiB-MRS-Setup-<версия>-x64.exe`.
 
 ## Структура проекта
 
@@ -44,6 +64,7 @@ cargo build --release
 - `src/ui/mod.rs` — пользовательский интерфейс на `iced` в стиле iOS Dark / Apple Music.
 - `src/ui/icons.rs` — векторные SVG-иконки в стиле iOS для интерфейса.
 - `build.rs` — сборка многоразмерного ICO из `assets/logo.png` и встраивание ресурсов Windows в исполняемый файл.
+- `installer/SiB-MRS.iss` — скрипт установщика Inno Setup для Windows x64.
 - `assets/` — ресурсы приложения: логотип `logo.png` и встроенные архивы расширений `adguard.zip` и `vkstyles.zip`.
 - `themes/` — встроенные темы оформления (`dark.toml`, `oled.toml`, `light.toml`, `catppuccin.toml`, `nord.toml`) и пользовательский `custom_web.css` для веб-плееров.
 
