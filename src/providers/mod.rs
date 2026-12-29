@@ -9,6 +9,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use lofty::file::{AudioFile, TaggedFileExt};
@@ -18,12 +19,15 @@ use crate::models::{Playlist, Track};
 
 /// Поддерживаемые расширения локальных аудиофайлов.
 const SUPPORTED_EXTENSIONS: [&str; 4] = ["mp3", "flac", "ogg", "wav"];
+/// Текст результата, которым завершается отменённое пользователем сканирование.
+pub const LOCAL_SCAN_CANCELLED: &str = "Сканирование остановлено";
 /// Браузерный User-Agent для загрузки аудиоданных, HLS-плейлистов и обложек.
 pub const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// Общий интерфейс источника музыки.
 pub trait MusicProvider: Send + Sync {
     /// Загружает список треков из локального источника.
+    #[allow(dead_code)]
     fn load(&self, source: &Path) -> Result<Vec<Track>, String>;
 
     /// Возвращает треки указанного плейлиста.
@@ -48,6 +52,23 @@ impl LocalProvider {
 
     /// Рекурсивно сканирует папку и читает теги найденных аудиофайлов.
     pub fn scan_folder(&self, root: &Path) -> Result<Vec<Track>, String> {
+        // Обычное сканирование не отменяется: передаём заведомо сброшенный флаг.
+        let cancel = AtomicBool::new(false);
+        self.scan_folder_cancellable(root, &cancel)
+    }
+
+    /// Сканирует папку с проверкой флага отмены между файлами и папками.
+    ///
+    /// При установленном `cancel` возвращает ошибку с текстом [`LOCAL_SCAN_CANCELLED`],
+    /// чтобы фоновая задача могла быстро завершиться, не блокируя интерфейс.
+    pub fn scan_folder_cancellable(
+        &self,
+        root: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Track>, String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(LOCAL_SCAN_CANCELLED.to_string());
+        }
         if !root.is_dir() {
             return Err(format!(
                 "Папка «{}» не найдена или не является каталогом",
@@ -56,10 +77,19 @@ impl LocalProvider {
         }
 
         let mut files = Vec::new();
-        collect_audio_files(root, &mut files);
+        collect_audio_files(root, &mut files, cancel);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(LOCAL_SCAN_CANCELLED.to_string());
+        }
         files.sort();
 
-        let tracks = files.into_iter().map(|path| read_track(path)).collect();
+        let mut tracks = Vec::with_capacity(files.len());
+        for path in files {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(LOCAL_SCAN_CANCELLED.to_string());
+            }
+            tracks.push(read_track(path));
+        }
 
         Ok(tracks)
     }
@@ -200,7 +230,10 @@ pub fn stable_id(key: &str) -> u64 {
 }
 
 /// Рекурсивно собирает пути к поддерживаемым аудиофайлам.
-fn collect_audio_files(dir: &Path, out: &mut Vec<PathBuf>) {
+fn collect_audio_files(dir: &Path, out: &mut Vec<PathBuf>, cancel: &AtomicBool) {
+    if cancel.load(Ordering::Relaxed) {
+        return;
+    }
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         // Недоступные подпапки пропускаем, чтобы одна ошибка не ломала всё сканирование.
@@ -208,6 +241,9 @@ fn collect_audio_files(dir: &Path, out: &mut Vec<PathBuf>) {
     };
 
     for entry in entries.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let path = entry.path();
         let file_type = match entry.file_type() {
             Ok(file_type) => file_type,
@@ -215,7 +251,7 @@ fn collect_audio_files(dir: &Path, out: &mut Vec<PathBuf>) {
         };
 
         if file_type.is_dir() {
-            collect_audio_files(&path, out);
+            collect_audio_files(&path, out, cancel);
         } else if file_type.is_file() && is_supported_audio(&path) {
             out.push(path);
         }

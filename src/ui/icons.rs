@@ -69,6 +69,28 @@ const REFRESH: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" hei
   <path d="M21 3v5h-5"/>
 </svg>"##;
 
+/// Крестик отмены сканирования и закрытия окна.
+const CLOSE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M6 6l12 12"/>
+  <path d="M18 6 6 18"/>
+</svg>"##;
+
+/// Свернуть окно: горизонтальная черта.
+const MINIMIZE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M6 12h12"/>
+</svg>"##;
+
+/// Развернуть окно: квадрат.
+const MAXIMIZE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="5.5" y="5.5" width="13" height="13" rx="1.8"/>
+</svg>"##;
+
+/// Восстановить размер окна: два наложенных квадрата.
+const RESTORE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="8" y="8" width="12" height="12" rx="1.8"/>
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>
+</svg>"##;
+
 /// Стрелка «Назад» для панели навигации встроенного браузера.
 const ARROW_BACK: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
   <path d="M19 12H5"/>
@@ -159,9 +181,20 @@ const SPOTIFY: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" hei
 
 /// Создаёт SVG-элемент нужного размера с перекраской в заданный цвет.
 fn icon<'a, Message: 'a>(source: &'static str, color: Color, size: f32) -> Element<'a, Message> {
+    icon_rotated(source, color, size, 0.0)
+}
+
+/// Строит SVG-иконку с поворотом вокруг центра на заданный угол в радианах.
+fn icon_rotated<'a, Message: 'a>(
+    source: &'static str,
+    color: Color,
+    size: f32,
+    radians: f32,
+) -> Element<'a, Message> {
     Svg::new(Handle::from_memory(source.as_bytes()))
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
+        .rotation(radians)
         .style(move |_theme, _status| svg::Style { color: Some(color) })
         .into()
 }
@@ -211,6 +244,26 @@ pub fn refresh_icon<'a, Message: 'a>(color: Color, size: f32) -> Element<'a, Mes
     icon(REFRESH, color, size)
 }
 
+/// Крестик отмены сканирования и закрытия окна.
+pub fn close_icon<'a, Message: 'a>(color: Color, size: f32) -> Element<'a, Message> {
+    icon(CLOSE, color, size)
+}
+
+/// Кнопка свернуть окно.
+pub fn minimize_icon<'a, Message: 'a>(color: Color, size: f32) -> Element<'a, Message> {
+    icon(MINIMIZE, color, size)
+}
+
+/// Кнопка развернуть окно.
+pub fn maximize_icon<'a, Message: 'a>(color: Color, size: f32) -> Element<'a, Message> {
+    icon(MAXIMIZE, color, size)
+}
+
+/// Кнопка восстановить размер окна.
+pub fn restore_icon<'a, Message: 'a>(color: Color, size: f32) -> Element<'a, Message> {
+    icon(RESTORE, color, size)
+}
+
 /// Стрелка «Назад» для встроенного веб-плеера.
 pub fn arrow_back_icon<'a, Message: 'a>(color: Color, size: f32) -> Element<'a, Message> {
     icon(ARROW_BACK, color, size)
@@ -231,9 +284,13 @@ pub fn chevron_down_icon<'a, Message: 'a>(color: Color, size: f32) -> Element<'a
     icon(CHEVRON_DOWN, color, size)
 }
 
-/// Шестерёнка настроек.
-pub fn settings_icon<'a, Message: 'a>(color: Color, size: f32) -> Element<'a, Message> {
-    icon(SETTINGS, color, size)
+/// Шестерёнка настроек; `radians` задаёт угол поворота вокруг центра.
+pub fn settings_icon<'a, Message: 'a>(
+    color: Color,
+    size: f32,
+    radians: f32,
+) -> Element<'a, Message> {
+    icon_rotated(SETTINGS, color, size, radians)
 }
 
 /// Динамик громкости.

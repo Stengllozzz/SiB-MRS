@@ -45,6 +45,28 @@ pub const WINDOW_OPACITY_MIN: f32 = 0.45;
 pub const WINDOW_OPACITY_MAX: f32 = 0.95;
 /// Прозрачность подложки окна по умолчанию.
 pub const WINDOW_OPACITY_DEFAULT: f32 = 0.78;
+/// Ширина окна по умолчанию в логических пикселях.
+pub const WINDOW_WIDTH_DEFAULT: f32 = 1280.0;
+/// Высота окна по умолчанию в логических пикселях.
+pub const WINDOW_HEIGHT_DEFAULT: f32 = 800.0;
+/// Минимально допустимая сохраняемая ширина окна.
+pub const WINDOW_WIDTH_MIN: f32 = 320.0;
+/// Минимально допустимая сохраняемая высота окна.
+pub const WINDOW_HEIGHT_MIN: f32 = 240.0;
+/// Максимально допустимая сохраняемая ширина окна.
+pub const WINDOW_WIDTH_MAX: f32 = 16384.0;
+/// Максимально допустимая сохраняемая высота окна.
+pub const WINDOW_HEIGHT_MAX: f32 = 16384.0;
+
+/// Ширина окна по умолчанию.
+fn default_window_width() -> f32 {
+    WINDOW_WIDTH_DEFAULT
+}
+
+/// Высота окна по умолчанию.
+fn default_window_height() -> f32 {
+    WINDOW_HEIGHT_DEFAULT
+}
 
 /// Эффект окна по умолчанию (обычное непрозрачное окно).
 fn default_window_effect() -> String {
@@ -81,6 +103,11 @@ fn default_ui_density() -> String {
     "normal".to_string()
 }
 
+/// Форма кнопок и значков по умолчанию.
+fn default_button_shape() -> String {
+    "rounded".to_string()
+}
+
 /// Список источников, отображаемых в меню по умолчанию.
 fn default_enabled_sources() -> Vec<String> {
     vec![
@@ -110,6 +137,9 @@ pub struct AppConfig {
     /// Плотность интерфейса: `"compact"` (0.85x), `"normal"` (1.0x) или `"spacious"` (1.15x).
     #[serde(default = "default_ui_density")]
     pub ui_density: String,
+    /// Форма кнопок и значков: `"drop"` (капля), `"rounded"` (скруглённая) или `"round"` (круглая).
+    #[serde(default = "default_button_shape")]
+    pub button_shape: String,
     /// Ключи источников, отображаемых в боковой панели (`local`, `yandex`, `vk`, `spotify`).
     #[serde(default = "default_enabled_sources")]
     pub enabled_sources: Vec<String>,
@@ -123,10 +153,6 @@ pub struct AppConfig {
     pub minimize_to_tray: bool,
     /// Показывать статус воспроизведения в Discord (Rich Presence).
     pub discord_rpc: bool,
-    /// Сохранять полностью загруженные сетевые треки в дисковый кэш.
-    pub audio_cache_enabled: bool,
-    /// Максимальный размер кэша аудио в мегабайтах.
-    pub audio_cache_limit_mb: u64,
     /// Подключать расширение AdGuard в встроенном веб-плеере.
     pub enable_adguard: bool,
     /// Подключать расширение VK Styles в встроенном веб-плеере VK Музыки.
@@ -142,6 +168,12 @@ pub struct AppConfig {
     /// Прозрачность подложки окна в режиме «Стекло» в диапазоне от 0.45 до 0.95.
     #[serde(default = "default_window_opacity")]
     pub window_opacity: f32,
+    /// Ширина окна в логических пикселях (сохраняется после изменения размера).
+    #[serde(default = "default_window_width")]
+    pub window_width: f32,
+    /// Высота окна в логических пикселях (сохраняется после изменения размера).
+    #[serde(default = "default_window_height")]
+    pub window_height: f32,
 }
 
 impl Default for AppConfig {
@@ -153,20 +185,21 @@ impl Default for AppConfig {
             show_sidebar: true,
             sidebar_mode: default_sidebar_mode(),
             ui_density: default_ui_density(),
+            button_shape: default_button_shape(),
             enabled_sources: default_enabled_sources(),
             track_format: "{artist} - {title}".to_string(),
             local_music_dir: None,
             last_source: "local".to_string(),
             minimize_to_tray: true,
             discord_rpc: true,
-            audio_cache_enabled: true,
-            audio_cache_limit_mb: 1024,
             enable_adguard: true,
             enable_vkstyles: true,
             web_bar_collapsed: false,
             volume: default_volume(),
             window_effect: default_window_effect(),
             window_opacity: default_window_opacity(),
+            window_width: default_window_width(),
+            window_height: default_window_height(),
         }
     }
 }
@@ -238,6 +271,12 @@ impl AppConfig {
             "spacious" => "spacious".to_string(),
             _ => "normal".to_string(),
         };
+        // Форма кнопок и значков.
+        self.button_shape = match self.button_shape.trim().to_lowercase().as_str() {
+            "drop" => "drop".to_string(),
+            "round" => "round".to_string(),
+            _ => "rounded".to_string(),
+        };
         // Нормализуем последний источник и путь к локальной папке.
         self.last_source = match self.last_source.trim().to_lowercase().as_str() {
             "yandex" => "yandex".to_string(),
@@ -273,9 +312,6 @@ impl AppConfig {
             let trimmed = dir.trim().to_string();
             self.local_music_dir = if trimmed.is_empty() { None } else { Some(trimmed) };
         }
-        if self.audio_cache_limit_mb == 0 {
-            self.audio_cache_limit_mb = AppConfig::default().audio_cache_limit_mb;
-        }
         self.volume = if self.volume.is_finite() {
             self.volume.clamp(0.0, 1.0)
         } else {
@@ -295,6 +331,19 @@ impl AppConfig {
         } else {
             WINDOW_OPACITY_DEFAULT
         };
+        // Некорректный или нулевой размер окна заменяем значением по умолчанию.
+        self.window_width = sanitize_window_dimension(
+            self.window_width,
+            WINDOW_WIDTH_DEFAULT,
+            WINDOW_WIDTH_MIN,
+            WINDOW_WIDTH_MAX,
+        );
+        self.window_height = sanitize_window_dimension(
+            self.window_height,
+            WINDOW_HEIGHT_DEFAULT,
+            WINDOW_HEIGHT_MIN,
+            WINDOW_HEIGHT_MAX,
+        );
         self
     }
 
@@ -310,6 +359,16 @@ impl AppConfig {
             "spacious" => 1.15,
             _ => 1.0,
         }
+    }
+}
+
+/// Проверяет конечность и диапазон размера окна; некорректное значение
+/// заменяет значением по умолчанию и округляет до целых пикселей.
+fn sanitize_window_dimension(value: f32, default: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() && value >= min && value <= max {
+        value.round()
+    } else {
+        default
     }
 }
 

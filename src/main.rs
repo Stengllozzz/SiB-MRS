@@ -39,12 +39,19 @@ fn main() -> iced::Result {
         }
     }
 
+    // Восстанавливаем сохранённый пользователем размер окна из конфигурации.
+    let window_config = config::AppConfig::load_or_create(config::CONFIG_PATH);
     let mut window = iced::window::Settings::default();
+    window.size = iced::Size::new(window_config.window_width, window_config.window_height);
     // Окно должно оставаться непрозрачным: `transparent = true` в winit на Windows
     // создаёт слой DirectComposition размером 1000x700, из-за которого при
     // разворачивании окна появляется серый прямоугольник. Эффект «Стекло»
     // рисуется нативно внутри iced градиентом и полупрозрачными панелями.
     window.transparent = false;
+    // Убираем системную рамку: сверху рисуется собственная минимальная полоса
+    // окна, а изменение размеров обеспечивается краевыми зонами интерфейса.
+    window.decorations = false;
+    window.resizable = true;
     window.icon = window_icon();
 
     iced::application("SiB-MRS", App::update, App::view)

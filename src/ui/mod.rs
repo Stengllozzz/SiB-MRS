@@ -4,13 +4,15 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::TryRecvError;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use iced::alignment::Horizontal;
+use iced::border::Radius;
 use iced::event;
 use iced::futures::SinkExt;
 use iced::gradient::{ColorStop, Linear};
@@ -20,13 +22,13 @@ use iced::widget::canvas::{
     self, Canvas, Event as CanvasEvent, Frame, Geometry, Path, Stroke, event::Status as CanvasStatus,
 };
 use iced::widget::{
-    button, column, container, horizontal_space, image, row, scrollable, slider, text, text_input,
-    tooltip, vertical_space,
+    MouseArea, Stack, button, column, container, horizontal_space, image, row, scrollable, slider,
+    text, text::Wrapping, text_input, tooltip, vertical_space,
 };
 use iced::window;
 use iced::{
-    Alignment, Background, Border, Color, ContentFit, Element, Gradient, Length, Point,
-    Rectangle, Size, Subscription, Task,
+    Alignment, Background, Border, Color, ContentFit, Element, Gradient, Length, Padding, Point,
+    Rectangle, Shadow, Size, Subscription, Task,
 };
 use notify::{RecursiveMode, Watcher};
 use souvlaki::MediaControlEvent;
@@ -36,8 +38,8 @@ use crate::cache;
 use crate::config::{
     custom_web_css_path, ensure_custom_web_css, load_themes, normalize_hex_color, parse_hex,
     parse_hex_or, AppConfig, ThemeConfig, CONFIG_PATH, CUSTOM_WEB_CSS_FILE, THEMES_DIR,
-    WINDOW_EFFECT_GLASS, WINDOW_EFFECT_NONE, WINDOW_OPACITY_DEFAULT, WINDOW_OPACITY_MAX,
-    WINDOW_OPACITY_MIN,
+    WINDOW_EFFECT_GLASS, WINDOW_EFFECT_NONE, WINDOW_HEIGHT_MAX, WINDOW_HEIGHT_MIN, WINDOW_OPACITY_DEFAULT,
+    WINDOW_OPACITY_MAX, WINDOW_OPACITY_MIN, WINDOW_WIDTH_MAX, WINDOW_WIDTH_MIN,
 };
 use crate::discord::DiscordManager;
 use crate::media::MediaManager;
@@ -49,6 +51,9 @@ use crate::web_player::{
 };
 
 mod icons;
+mod smooth_scroll;
+
+use smooth_scroll::{SmoothScrollState, WheelCapture};
 
 async fn run_blocking<T, F>(task: F) -> Result<T, String>
 where
@@ -141,7 +146,7 @@ impl SourceKind {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Palette {
     bg: Color,
     surface: Color,
@@ -195,6 +200,36 @@ impl Palette {
             density,
             glass: false,
         }
+    }
+
+    /// Интерполирует цвета палитры между `self` и `other`; геометрия и
+    /// типографика (отступы, радиусы, размер шрифта, плотность) применяются сразу.
+    fn lerp(self, other: Self, t: f32) -> Self {
+        Self {
+            bg: mix(self.bg, other.bg, t),
+            surface: mix(self.surface, other.surface, t),
+            text: mix(self.text, other.text, t),
+            muted: mix(self.muted, other.muted, t),
+            accent: mix(self.accent, other.accent, t),
+            border: mix(self.border, other.border, t),
+            border_color: mix(self.border_color, other.border_color, t),
+            border_width: other.border_width,
+            radius: other.radius,
+            font_size: other.font_size,
+            density: other.density,
+            glass: other.glass,
+        }
+    }
+
+    /// Совпадают ли все цвета палитры (без учёта геометрии и флага `glass`).
+    fn colors_eq(&self, other: &Self) -> bool {
+        self.bg == other.bg
+            && self.surface == other.surface
+            && self.text == other.text
+            && self.muted == other.muted
+            && self.accent == other.accent
+            && self.border == other.border
+            && self.border_color == other.border_color
     }
 
     /// Масштабирует вертикальный и горизонтальный отступы с учётом плотности интерфейса.
@@ -269,39 +304,20 @@ impl Palette {
     fn control_radius(&self) -> f32 {
         (self.radius * 0.75).clamp(10.0, 16.0)
     }
-    /// Светлая полупрозрачная кромка стеклянных панелей в режиме «Стекло».
-    fn glass_edge_color(&self) -> Color {
-        Color {
-            a: if self.is_light() { 0.55 } else { 0.22 },
-            ..mix(self.border_color, Color::WHITE, 0.55)
-        }
-    }
-    /// Тонкая стеклянная обводка панелей; в обычном режиме граница отсутствует.
+    /// Панели и карточки без видимой обводки: объём задают фон и тень.
     fn glass_border(&self, radius: f32) -> Border {
-        if self.glass {
-            Border {
-                color: self.glass_edge_color(),
-                width: 1.0,
-                radius: radius.into(),
-            }
-        } else {
-            Border {
-                color: Color::TRANSPARENT,
-                width: 0.0,
-                radius: radius.into(),
-            }
+        Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: radius.into(),
         }
     }
-    /// Рамка карточек и панелей: стеклянная в режиме «Стекло», обычная из темы иначе.
+    /// Рамка карточек и панелей без видимой обводки — только скругление углов.
     fn content_border(&self, radius: f32) -> Border {
-        if self.glass {
-            self.glass_border(radius)
-        } else {
-            Border {
-                color: self.border_color,
-                width: self.border_width,
-                radius: radius.into(),
-            }
+        Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: radius.into(),
         }
     }
 }
@@ -337,6 +353,20 @@ fn relative_luminance(color: Color) -> f32 {
 const PROGRESS_MIN_DISPLAY: Duration = Duration::from_secs(1);
 const ERROR_BANNER_DURATION: Duration = Duration::from_secs(10);
 const PROGRESS_DOTS_INTERVAL: Duration = Duration::from_millis(350);
+/// Период полного цикла анимации градиента на кнопках.
+const BUTTON_GRADIENT_PERIOD: Duration = Duration::from_secs(5);
+/// Частота перерисовки кадров анимации кнопок (~30 FPS).
+const BUTTON_ANIM_INTERVAL: Duration = Duration::from_millis(33);
+/// Момент первого запуска анимации кнопок, общий для всех стилей.
+static BUTTON_ANIM_START: OnceLock<Instant> = OnceLock::new();
+/// Форма кнопок и значков: 0 — капля, 1 — скруглённая, 2 — круглая.
+const BUTTON_SHAPE_DROP: u8 = 0;
+const BUTTON_SHAPE_ROUNDED: u8 = 1;
+const BUTTON_SHAPE_ROUND: u8 = 2;
+/// Текущая выбранная форма кнопок; обновляется из настроек и при запуске.
+static BUTTON_SHAPE: AtomicU8 = AtomicU8::new(BUTTON_SHAPE_ROUNDED);
+/// Пауза после последнего изменения размера окна перед записью в config.toml.
+const WINDOW_SIZE_SAVE_DELAY: Duration = Duration::from_millis(400);
 /// Частота кадров пружинной анимации баннера (~60 FPS).
 const BANNER_ANIM_INTERVAL: Duration = Duration::from_millis(16);
 /// Длительность пружинного выезда баннера сверху.
@@ -362,8 +392,28 @@ const ACCENT_PRESETS: [(&str, &str); 6] = [
     ("Orange", "#FF9F0A"),
     ("Gold", "#FFD60A"),
 ];
+/// Длительность плавного появления и скрытия карточки подробностей трека.
+const TRACK_DETAILS_ANIM_DURATION: Duration = Duration::from_millis(240);
+/// Короткая пауза перед стартом анимации, пока WebView2 скрывается под карточкой.
+const TRACK_DETAILS_WEB_HIDE_DELAY: Duration = Duration::from_millis(90);
 /// Длительность плавного раскрытия и сворачивания карточки шестиугольной палитры.
 const HEX_PALETTE_ANIM_DURATION: Duration = Duration::from_millis(260);
+/// Длительность полёта логотипа к центру и появления окна «О программе».
+const ABOUT_ANIM_DURATION: Duration = Duration::from_millis(380);
+/// Длительность «примагничивания» капли активного источника к новой кнопке.
+const SOURCE_SWITCH_ANIM_DURATION: Duration = Duration::from_millis(460);
+/// Длительность плавного переключения iOS-тумблеров с отскоком.
+const SWITCH_ANIM_DURATION: Duration = Duration::from_millis(360);
+/// Длительность поворота шестерёнки кнопки настроек с отскоком.
+const SETTINGS_SPIN_DURATION: Duration = Duration::from_millis(520);
+/// Итоговый угол поворота шестерёнки при открытых настройках (180°).
+const SETTINGS_SPIN_ANGLE: f32 = std::f32::consts::PI;
+/// Длительность плавного раскрытия перемотки при наведении или перетаскивании.
+const SEEK_EXPAND_DURATION: Duration = Duration::from_millis(190);
+/// Длительность плавного появления и скрытия панели управления музыкой.
+const PLAYER_VISIBILITY_DURATION: Duration = Duration::from_millis(280);
+/// Пауза перед стартом анимации, пока нативное окно WebView2 скрывается.
+const ABOUT_WEB_HIDE_DELAY: Duration = Duration::from_millis(120);
 /// Высота интерактивного холста шестиугольной палитры в настройках.
 const HEX_PALETTE_HEIGHT: f32 = 500.0;
 /// Радиус сот в кольцах вокруг центрального шестиугольника (6 колец = 127 сот).
@@ -386,6 +436,356 @@ impl HexPaletteAnim {
         let elapsed = now.saturating_duration_since(self.started_at);
         let total = HEX_PALETTE_ANIM_DURATION.as_secs_f32().max(f32::EPSILON);
         (elapsed.as_secs_f32() / total).clamp(0.0, 1.0)
+    }
+}
+
+/// Состояние анимации появления или скрытия окна «О программе».
+#[derive(Debug, Clone, Copy)]
+struct AboutAnim {
+    started_at: Instant,
+    opening: bool,
+}
+
+impl AboutAnim {
+    /// Прогресс анимации от 0.0 до 1.0.
+    fn progress(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started_at);
+        let total = ABOUT_ANIM_DURATION.as_secs_f32().max(f32::EPSILON);
+        (elapsed.as_secs_f32() / total).clamp(0.0, 1.0)
+    }
+}
+
+/// Состояние анимации появления или скрытия карточки подробностей трека.
+#[derive(Debug, Clone, Copy)]
+struct TrackDetailsAnim {
+    started_at: Instant,
+    opening: bool,
+}
+
+impl TrackDetailsAnim {
+    /// Прогресс анимации от 0.0 до 1.0.
+    fn progress(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started_at);
+        let total = TRACK_DETAILS_ANIM_DURATION.as_secs_f32().max(f32::EPSILON);
+        (elapsed.as_secs_f32() / total).clamp(0.0, 1.0)
+    }
+}
+
+/// Состояние анимации переключения активного источника в сайдбаре.
+#[derive(Debug, Clone, Copy)]
+struct SourceSwitchAnim {
+    from: SourceKind,
+    to: SourceKind,
+    started_at: Instant,
+}
+
+impl SourceSwitchAnim {
+    /// Прогресс анимации от 0.0 до 1.0.
+    fn progress(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started_at);
+        let total = SOURCE_SWITCH_ANIM_DURATION.as_secs_f32().max(f32::EPSILON);
+        (elapsed.as_secs_f32() / total).clamp(0.0, 1.0)
+    }
+}
+
+/// Подготовленные данные для отрисовки перетекающей капли между кнопками.
+#[derive(Debug, Clone, Copy)]
+struct SourceSwitchVisual {
+    from_idx: usize,
+    to_idx: usize,
+    raw: f32,
+    eased: f32,
+}
+
+impl SourceSwitchVisual {
+    /// Вес активной подсветки кнопки с данным индексом (0.0–1.0).
+    fn highlight(&self, idx: usize) -> f32 {
+        if idx == self.from_idx {
+            (1.0 - self.eased).clamp(0.0, 1.0)
+        } else if idx == self.to_idx {
+            self.eased.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Идентификатор переключателя в настройках для анимации его бегунка.
+/// Основные прокручиваемые области с плавным инерционным скроллом.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SmoothScrollArea {
+    /// Список треков локальной библиотеки.
+    Library,
+    /// Экран настроек.
+    Settings,
+    /// Список плейлистов.
+    Playlists,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SwitchKey {
+    MinimizeToTray,
+    DiscordRpc,
+    Adguard,
+    VkStyles,
+    Source(&'static str),
+}
+
+/// Состояние плавного переключения тумблера с отскоком бегунка.
+#[derive(Debug, Clone, Copy)]
+struct SwitchAnim {
+    from: f32,
+    to: f32,
+    started_at: Instant,
+}
+
+impl SwitchAnim {
+    /// Прогресс анимации от 0.0 до 1.0.
+    fn progress(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started_at);
+        let total = SWITCH_ANIM_DURATION.as_secs_f32().max(f32::EPSILON);
+        (elapsed.as_secs_f32() / total).clamp(0.0, 1.0)
+    }
+}
+
+/// Состояние анимации поворота шестерёнки кнопки настроек.
+#[derive(Debug, Clone, Copy)]
+struct SettingsSpinAnim {
+    from: f32,
+    to: f32,
+    started_at: Instant,
+}
+
+impl SettingsSpinAnim {
+    /// Прогресс анимации от 0.0 до 1.0.
+    fn progress(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started_at);
+        let total = SETTINGS_SPIN_DURATION.as_secs_f32().max(f32::EPSILON);
+        (elapsed.as_secs_f32() / total).clamp(0.0, 1.0)
+    }
+}
+
+/// Состояние плавного раскрытия перемотки под капсулами плеера.
+#[derive(Debug, Clone, Copy)]
+struct SeekExpandAnim {
+    from: f32,
+    to: f32,
+    started_at: Instant,
+}
+
+impl SeekExpandAnim {
+    /// Текущая степень раскрытия: 0.0 — компактная полоса, 1.0 — полный вид.
+    fn value(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started_at);
+        let total = SEEK_EXPAND_DURATION.as_secs_f32().max(f32::EPSILON);
+        let raw = (elapsed.as_secs_f32() / total).clamp(0.0, 1.0);
+        self.from + (self.to - self.from) * ease_out_cubic(raw)
+    }
+
+    /// Завершилась ли анимация раскрытия.
+    fn is_finished(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started_at) >= SEEK_EXPAND_DURATION
+    }
+}
+
+/// Состояние плавного появления или скрытия панели управления музыкой.
+#[derive(Debug, Clone, Copy)]
+struct PlayerVisibilityAnim {
+    from: f32,
+    to: f32,
+    started_at: Instant,
+}
+
+impl PlayerVisibilityAnim {
+    /// Текущая видимость панели: 0.0 — скрыта, 1.0 — показана полностью.
+    fn value(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started_at);
+        let total = PLAYER_VISIBILITY_DURATION.as_secs_f32().max(f32::EPSILON);
+        let raw = (elapsed.as_secs_f32() / total).clamp(0.0, 1.0);
+        self.from + (self.to - self.from) * smoothstep(raw)
+    }
+
+    /// Завершилась ли анимация видимости панели.
+    fn is_finished(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started_at) >= PLAYER_VISIBILITY_DURATION
+    }
+}
+
+/// Длительность плавной смены палитры (фон, панели, текст, акцент, границы)
+/// и цветов градиента при выборе темы, акцента или переключении эффекта окна.
+const THEME_ANIM_DURATION: Duration = Duration::from_millis(420);
+
+/// Три опорных цвета фонового градиента (свечение, середина и глубина)
+/// и дополнительное свечение в правом верхнем углу.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GradientColors {
+    /// Верхний левый угол: мягкое свечение акцентного цвета.
+    glow: Color,
+    /// Правый верхний угол: дополнительное мягкое свечение акцента.
+    top_right: Color,
+    /// Середина: плавный переход к поверхности темы.
+    middle: Color,
+    /// Нижний правый угол: глубокий тон фона.
+    deep: Color,
+}
+
+impl GradientColors {
+    /// Выводит опорные цвета из палитры активной темы: свечение акцента
+    /// в одном углу и плавный переход к глубокому тону темы.
+    fn from_palette(p: Palette) -> Self {
+        let bg = opaque(p.bg);
+        let surface = opaque(p.surface);
+        let accent = opaque(p.accent);
+        Self {
+            glow: mix(bg, accent, if p.is_light() { 0.30 } else { 0.34 }),
+            top_right: mix(bg, accent, if p.is_light() { 0.26 } else { 0.32 }),
+            middle: mix(bg, surface, if p.is_light() { 0.85 } else { 0.70 }),
+            deep: if p.is_light() {
+                mix(surface, accent, 0.08)
+            } else {
+                mix(bg, Color::BLACK, 0.38)
+            },
+        }
+    }
+
+    /// Линейно интерполирует каждый опорный цвет между `self` и `other`.
+    fn lerp(self, other: Self, t: f32) -> Self {
+        Self {
+            glow: mix(self.glow, other.glow, t),
+            top_right: mix(self.top_right, other.top_right, t),
+            middle: mix(self.middle, other.middle, t),
+            deep: mix(self.deep, other.deep, t),
+        }
+    }
+}
+
+/// Кадр слоя градиента: цвета и общая непрозрачность слоя.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GradientFrame {
+    colors: GradientColors,
+    /// 0.0 — слой растворён в фоне темы, 1.0 — градиент показан полностью.
+    opacity: f32,
+}
+
+impl GradientFrame {
+    /// Начальный кадр до первой синхронизации с настройками.
+    fn hidden() -> Self {
+        Self {
+            colors: GradientColors {
+                glow: Color::BLACK,
+                top_right: Color::BLACK,
+                middle: Color::BLACK,
+                deep: Color::BLACK,
+            },
+            opacity: 0.0,
+        }
+    }
+
+    /// Линейно интерполирует цвета и непрозрачность кадра.
+    fn lerp(self, other: Self, t: f32) -> Self {
+        Self {
+            colors: self.colors.lerp(other.colors, t),
+            opacity: self.opacity + (other.opacity - self.opacity) * t,
+        }
+    }
+
+    /// Преобразует кадр в `iced::Gradient`: диагональный линейный градиент
+    /// из трёх стопов (свечение → середина → глубина).
+    fn to_gradient(self) -> Gradient {
+        let opacity = self.opacity.clamp(0.0, 1.0);
+        let stop = |color: Color| Color {
+            a: color.a * opacity,
+            ..color
+        };
+        Gradient::Linear(Linear {
+            // CSS-угол 45°: свечение в нижнем левом углу переходит к глубине в верхнем правом.
+            angle: std::f32::consts::FRAC_PI_4.into(),
+            stops: [
+                Some(ColorStop { offset: 0.0, color: stop(self.colors.glow) }),
+                Some(ColorStop { offset: 0.42, color: stop(self.colors.middle) }),
+                Some(ColorStop { offset: 1.0, color: stop(self.colors.deep) }),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+        })
+    }
+
+    /// Дополнительное мягкое свечение в правом верхнем углу поверх основного
+    /// градиента: прозрачно в остальной части окна и растворяется вместе с ним.
+    fn to_corner_gradient(self) -> Gradient {
+        let opacity = self.opacity.clamp(0.0, 1.0);
+        let corner = self.colors.top_right;
+        let stop = |color: Color| Color {
+            a: color.a * opacity,
+            ..color
+        };
+        // Прозрачный стоп того же оттенка, чтобы не было тёмной каймы при смешении.
+        let clear = Color { a: 0.0, ..corner };
+        Gradient::Linear(Linear {
+            // CSS-угол 45°: от нижнего левого угла к правому верхнему.
+            angle: std::f32::consts::FRAC_PI_4.into(),
+            stops: [
+                Some(ColorStop { offset: 0.0, color: clear }),
+                Some(ColorStop { offset: 0.58, color: clear }),
+                Some(ColorStop { offset: 1.0, color: stop(corner) }),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+        })
+    }
+}
+
+/// Активная анимация смены оформления: цвета всей палитры (включая текст,
+/// панели, границы и акцент) и кадр градиента перетекают одновременно.
+#[derive(Debug, Clone, Copy)]
+struct ThemeAnim {
+    /// Стартовая палитра. При прерывании анимации — её текущий промежуточный
+    /// кадр, поэтому быстрые клики подряд не дают визуального рывка.
+    from_palette: Palette,
+    /// Целевая палитра: цвета выбранной темы и акцента.
+    to_palette: Palette,
+    /// Стартовый кадр градиента.
+    from_gradient: GradientFrame,
+    /// Целевой кадр градиента: цвета темы/акцента и видимость слоя.
+    to_gradient: GradientFrame,
+    /// Момент старта перехода; прогресс = (now - started_at) / THEME_ANIM_DURATION.
+    started_at: Instant,
+}
+
+impl ThemeAnim {
+    /// Линейный прогресс анимации от 0.0 до 1.0.
+    fn progress(&self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started_at);
+        let total = THEME_ANIM_DURATION.as_secs_f32().max(f32::EPSILON);
+        (elapsed.as_secs_f32() / total).clamp(0.0, 1.0)
+    }
+
+    /// Сглаженный прогресс (ease-in-out): медленный старт, разгон и мягкое торможение.
+    fn eased_progress(&self, now: Instant) -> f32 {
+        smoothstep(self.progress(now))
+    }
+
+    /// Промежуточная палитра в момент `now`.
+    fn palette_at(&self, now: Instant) -> Palette {
+        self.from_palette
+            .lerp(self.to_palette, self.eased_progress(now))
+    }
+
+    /// Промежуточный кадр градиента в момент `now`.
+    fn gradient_at(&self, now: Instant) -> GradientFrame {
+        self.from_gradient
+            .lerp(self.to_gradient, self.eased_progress(now))
+    }
+
+    /// Завершена ли анимация.
+    fn is_finished(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started_at) >= THEME_ANIM_DURATION
     }
 }
 
@@ -451,6 +851,27 @@ fn ease_out_cubic(t: f32) -> f32 {
 fn smoothstep(t: f32) -> f32 {
     let x = t.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
+}
+
+/// Магнитная кривая переключения источников: плавный разгон, лёгкий
+/// перелёт к цели и мягкое «прилипание» обратно.
+fn magnetic_ease(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    let base = smoothstep(x);
+    let pull = (std::f32::consts::PI * x).sin();
+    base + 0.42 * pull * x * x
+}
+
+/// Плавно смешивает радиусы углов кнопки с радиусом капсулы.
+fn morph_radius(base: Radius, pill: f32, t: f32) -> Radius {
+    let k = t.clamp(0.0, 1.0);
+    let blend = |value: f32| value + (pill - value) * k;
+    Radius {
+        top_left: blend(base.top_left),
+        top_right: blend(base.top_right),
+        bottom_right: blend(base.bottom_right),
+        bottom_left: blend(base.bottom_left),
+    }
 }
 
 impl StatusBanner {
@@ -582,10 +1003,28 @@ fn normalize_progress_text(text: &str) -> String {
         .to_string()
 }
 
+/// Направление изменения размера окна за край или угол.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeDirection {
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     ChooseFolder,
-    FolderScanned(Result<Vec<Track>, String>),
+    /// Принудительное пересканирование локальной библиотеки кнопкой «Обновить».
+    RefreshLocalLibrary,
+    /// Остановка текущего фонового сканирования локальной библиотеки.
+    CancelLocalScan,
+    /// Результат сканирования: поколение запуска и список треков или ошибка.
+    FolderScanned(u64, Result<Vec<Track>, String>),
     SearchChanged(String),
     SearchSubmit,
     SelectSource(SourceKind),
@@ -620,6 +1059,8 @@ pub enum Message {
     SelectSidebarMode(String),
     /// Выбор плотности интерфейса: \"compact\", \"normal\" или \"spacious\".
     SelectUiDensity(String),
+    /// Выбор формы кнопок и значков: \"drop\", \"rounded\" или \"round\".
+    SelectButtonShape(String),
     /// Выбор эффекта окна: "none" (обычный фон) или "glass" (стекло с градиентом).
     SelectWindowEffect(String),
     /// Изменение прозрачности подложки окна в режиме «Стекло».
@@ -632,10 +1073,25 @@ pub enum Message {
     CloseHexPalette,
     /// Кадр анимации плавного раскрытия или сворачивания палитры цветов.
     HexPaletteAnimTick,
+    /// Кадр анимации смены оформления: цвета палитры и градиент (запрашивается у окна).
+    ThemeAnimTick,
     OpenSettings,
     CloseSettings,
-    ReloadConfig,
     WindowCloseRequested(window::Id),
+    /// Получен идентификатор главного окна iced.
+    WindowAttached(Option<window::Id>),
+    /// Нажатие на зону перетаскивания верхней полосы окна.
+    TitleBarPressed,
+    /// Кнопка сворачивания окна в верхней полосе.
+    TitleBarMinimize,
+    /// Кнопка разворачивания или восстановления окна.
+    TitleBarToggleMaximize,
+    /// Кнопка закрытия окна в верхней полосе.
+    TitleBarClose,
+    /// Актуальное состояние разворота окна.
+    WindowMaximizedChanged(bool),
+    /// Начало изменения размера окна за указанный край или угол.
+    WindowResizeStart(ResizeDirection),
     MediaWindowHandle(Option<isize>),
     MediaControl(MediaControlEvent),
     ToggleMinimizeToTray,
@@ -643,7 +1099,6 @@ pub enum Message {
     HotkeyPlayPause,
     HotkeySeek(f32),
     HotkeyFocusSearch,
-    ToggleAudioCache,
     /// Включение или отключение расширения AdGuard во встроенном веб-плеере.
     ToggleAdguard,
     /// Включение или отключение расширения VK Styles во встроенном веб-плеере.
@@ -652,7 +1107,55 @@ pub enum Message {
     BannerDotsTick,
     /// Кадр пружинной анимации выезда или убирания баннера.
     BannerAnimTick,
-    ClearAudioCache,
+    /// Кадр анимации градиентов на кнопках.
+    ButtonAnimTick,
+    /// Кадр анимации перетекания активной подсветки между источниками.
+    SourceSwitchAnimTick,
+    /// Кадр анимации переключения тумблеров в настройках.
+    SwitchAnimTick,
+    /// Кадр анимации поворота шестерёнки кнопки настроек.
+    SettingsAnimTick,
+    /// Курсор вошёл в область перемотки или покинул её.
+    SeekHover(bool),
+    /// Кадр плавного раскрытия или сворачивания перемотки.
+    SeekExpandTick,
+    /// Кадр плавного появления или скрытия панели управления музыкой.
+    PlayerAnimTick,
+    /// Прокрутка колесом мыши в области с инерционным скроллом.
+    SmoothScrollWheel {
+        area: SmoothScrollArea,
+        delta_y: f32,
+    },
+    /// Остановка инерции при нажатии внутри области прокрутки.
+    SmoothScrollStop { area: SmoothScrollArea },
+    /// Обновление положения вьюпорта области прокрутки.
+    SmoothScrollViewport {
+        area: SmoothScrollArea,
+        y: f32,
+        max_scroll_y: f32,
+    },
+    /// Кадр анимации плавного скролла.
+    SmoothScrollTick,
+    /// Открыть встроенное окно «О программе».
+    OpenAbout,
+    /// Закрыть встроенное окно «О программе».
+    CloseAbout,
+    /// Кадр анимации появления или скрытия окна «О программе».
+    AboutAnimTick,
+    /// Нажатие внутри карточки «О программе» (гасит закрытие по фону).
+    AboutNoop,
+    /// Открыть подробную информацию о текущем треке.
+    OpenTrackDetails,
+    /// Закрыть подробную информацию о текущем треке.
+    CloseTrackDetails,
+    /// Кадр анимации появления или скрытия карточки подробностей трека.
+    TrackDetailsAnimTick,
+    /// Нажатие внутри карточки трека (гасит закрытие по фону).
+    TrackDetailsNoop,
+    /// Клавиша Esc: закрывает верхний открытый оверлей.
+    HotkeyEscape,
+    /// Очистка дискового кэша обложек.
+    ClearCoverCache,
     /// Сброс сохранённой сессии онлайн-сервиса (удаление папки профиля WebView2).
     ResetWebSession(WebService),
     CoverLoaded {
@@ -698,6 +1201,10 @@ pub struct App {
     local_scanned: bool,
     is_scanning: bool,
     scan_switches_to_local: bool,
+    /// Флаг отмены активного фонового сканирования локальной папки.
+    scan_cancel: Option<Arc<AtomicBool>>,
+    /// Поколение сканирования: устаревшие результаты отменённых задач игнорируются.
+    scan_serial: u64,
     playlists: Vec<Playlist>,
     active_playlist: Option<String>,
     loading_playlists: bool,
@@ -720,6 +1227,12 @@ pub struct App {
     show_hex_palette: bool,
     /// Активная анимация раскрытия или сворачивания палитры цветов.
     hex_palette_anim: Option<HexPaletteAnim>,
+    /// Активная анимация смены оформления: палитра и градиент (`None` в покое).
+    theme_anim: Option<ThemeAnim>,
+    /// Последняя показанная палитра — стартовая точка для следующего перехода.
+    palette_shown: Palette,
+    /// Последний показанный кадр градиента — стартовая точка для следующего перехода.
+    gradient_shown: GradientFrame,
     themes: BTreeMap<String, ThemeConfig>,
     show_settings: bool,
     media: MediaManager,
@@ -736,6 +1249,38 @@ pub struct App {
     cover_handle: Option<image::Handle>,
     /// Постоянный дескриптор встроенного логотипа для шапки сайдбара.
     logo_handle: image::Handle,
+    /// Фотография автора Stengllozzz для окна «О программе».
+    avatar_stengllozzz: image::Handle,
+    /// Фотография автора Akinozuru999 для окна «О программе».
+    avatar_akinozuru: image::Handle,
+    /// Открыто ли окно «О программе».
+    about_open: bool,
+    /// Активная анимация появления или скрытия окна «О программе».
+    about_anim: Option<AboutAnim>,
+    /// Открыта ли карточка с подробной информацией о треке.
+    track_details_open: bool,
+    /// Активная анимация появления или скрытия карточки подробностей трека.
+    track_details_anim: Option<TrackDetailsAnim>,
+    /// Активная анимация переключения источника в сайдбаре.
+    source_switch_anim: Option<SourceSwitchAnim>,
+    /// Активные анимации тумблеров настроек по их идентификаторам.
+    switch_anims: BTreeMap<SwitchKey, SwitchAnim>,
+    /// Активная анимация поворота шестерёнки кнопки настроек.
+    settings_spin: Option<SettingsSpinAnim>,
+    /// Курсор находится над областью перемотки.
+    seek_hovered: bool,
+    /// Пользователь перетаскивает ползунок перемотки.
+    seek_dragging: bool,
+    /// Активная анимация раскрытия или сворачивания перемотки.
+    seek_expand: Option<SeekExpandAnim>,
+    /// Активная анимация появления или скрытия панели управления музыкой.
+    player_anim: Option<PlayerVisibilityAnim>,
+    /// Состояние плавного скролла списка локальной библиотеки.
+    scroll_library: SmoothScrollState,
+    /// Состояние плавного скролла экрана настроек.
+    scroll_settings: SmoothScrollState,
+    /// Состояние плавного скролла списка плейлистов.
+    scroll_playlists: SmoothScrollState,
     /// Дочерний процесс встроенного веб-плеера (WebView2) активного онлайн-сервиса.
     web_player: Option<WebPlayerProcess>,
     /// Содержимое адресной строки веб-плеера.
@@ -776,6 +1321,16 @@ pub struct App {
     window_focused: bool,
     /// Последний известный логический размер клиентской области главного окна.
     window_size: Size,
+    /// Размер окна изменён и ещё не записан в config.toml.
+    window_size_dirty: bool,
+    /// Момент последнего изменения размера окна для отложенного сохранения.
+    window_resized_at: Option<Instant>,
+    /// Идентификатор главного окна iced.
+    window_id: Option<window::Id>,
+    /// Главное окно сейчас развёрнуто на весь экран.
+    maximized: bool,
+    /// Момент первого нажатия на полосу окна для определения двойного клика.
+    title_bar_last_press: Option<Instant>,
 }
 
 impl Default for App {
@@ -788,6 +1343,8 @@ impl App {
     pub fn new() -> Self {
         let audio = spawn_audio();
         let mut config = AppConfig::load_or_create(CONFIG_PATH);
+        // Применяем сохранённую форму кнопок и значков до первой отрисовки.
+        set_button_shape(&config.button_shape);
         // Создаём `themes/custom_web.css` с шаблонным комментарием, если файла ещё нет.
         ensure_custom_web_css(THEMES_DIR);
         // `load_themes` также создаёт в `themes/` все пять встроенных тем, если их нет.
@@ -813,10 +1370,8 @@ impl App {
         };
         let synced_discord_enabled = config.discord_rpc;
         let discord = DiscordManager::new(config.discord_rpc);
-        let _ = audio.commands.send(AudioCommand::SetCacheSettings {
-            enabled: config.audio_cache_enabled,
-            limit_mb: config.audio_cache_limit_mb,
-        });
+        // Начальный размер окна соответствует сохранённому в конфигурации.
+        let initial_window_size = Size::new(config.window_width, config.window_height);
         let mut app = Self {
             audio,
             source,
@@ -829,6 +1384,8 @@ impl App {
             local_scanned: false,
             is_scanning: false,
             scan_switches_to_local: false,
+            scan_cancel: None,
+            scan_serial: 0,
             playlists: Vec::new(),
             active_playlist: None,
             loading_playlists: false,
@@ -845,6 +1402,10 @@ impl App {
             accent_input,
             show_hex_palette: false,
             hex_palette_anim: None,
+            theme_anim: None,
+            // Временные значения: сразу после сборки заменяются палитрой из конфига.
+            palette_shown: Palette::from_theme(&ThemeConfig::default(), None, 1.0),
+            gradient_shown: GradientFrame::hidden(),
             themes,
             show_settings: false,
             media,
@@ -862,6 +1423,26 @@ impl App {
             logo_handle: image::Handle::from_bytes(
                 include_bytes!("../../assets/logo.png").as_slice(),
             ),
+            avatar_stengllozzz: image::Handle::from_bytes(
+                include_bytes!("../../assets/avatar_stengllozzz.png").as_slice(),
+            ),
+            avatar_akinozuru: image::Handle::from_bytes(
+                include_bytes!("../../assets/avatar_akinozuru999.png").as_slice(),
+            ),
+            about_open: false,
+            about_anim: None,
+            track_details_open: false,
+            track_details_anim: None,
+            source_switch_anim: None,
+            switch_anims: BTreeMap::new(),
+            settings_spin: None,
+            seek_hovered: false,
+            seek_dragging: false,
+            seek_expand: None,
+            player_anim: None,
+            scroll_library: SmoothScrollState::new("library-scroll"),
+            scroll_settings: SmoothScrollState::new("settings-scroll"),
+            scroll_playlists: SmoothScrollState::new("playlists-scroll"),
             web_player: None,
             web_url_input: initial_web_url.clone(),
             web_url_dirty: false,
@@ -881,8 +1462,16 @@ impl App {
             web_auto_reload_serial: 0,
             window_hidden: false,
             window_focused: true,
-            window_size: Size::new(1280.0, 800.0),
+            window_size: initial_window_size,
+            window_size_dirty: false,
+            window_resized_at: None,
+            window_id: None,
+            maximized: false,
+            title_bar_last_press: None,
         };
+        // Начальные палитра и градиент сразу соответствуют теме из конфига (без анимации).
+        app.palette_shown = app.target_palette();
+        app.gradient_shown = app.target_gradient_frame();
         app.poll_audio();
         // Восстанавливаем сохранённую громкость локального плеера.
         let saved_volume = app.config.volume.clamp(0.0, 1.0);
@@ -957,6 +1546,54 @@ impl App {
         if self.hex_palette_anim.is_some() {
             subscriptions.push(
                 iced::time::every(BANNER_ANIM_INTERVAL).map(|_| Message::HexPaletteAnimTick),
+            );
+        }
+        // Плавная смена оформления (палитра и градиент): кадры берём у окна
+        // (частота обновления экрана) только пока идёт анимация — в покое
+        // подписка не создаётся и процессор не нагружается.
+        if self.theme_anim.is_some() {
+            subscriptions.push(window::frames().map(|_| Message::ThemeAnimTick));
+        }
+        // Кадры анимации окна «О программе» берём у окна (по факту перерисовки),
+        // только пока идёт полёт логотипа: так движение синхронно с экраном и не
+        // зависит от точности системного таймера.
+        if self.about_anim.is_some() {
+            subscriptions.push(window::frames().map(|_| Message::AboutAnimTick));
+        }
+        // Кадры анимации карточки подробностей трека.
+        if self.track_details_anim.is_some() {
+            subscriptions.push(window::frames().map(|_| Message::TrackDetailsAnimTick));
+        }
+        // Кадры перетекания капли между кнопками источников.
+        if self.source_switch_anim.is_some() {
+            subscriptions.push(window::frames().map(|_| Message::SourceSwitchAnimTick));
+        }
+        // Кадры переключения тумблеров в настройках нужны только пока идёт анимация.
+        if !self.switch_anims.is_empty() {
+            subscriptions.push(window::frames().map(|_| Message::SwitchAnimTick));
+        }
+        // Кадры поворота шестерёнки кнопки настроек.
+        if self.settings_spin.is_some() {
+            subscriptions.push(window::frames().map(|_| Message::SettingsAnimTick));
+        }
+        // Кадры плавного раскрытия перемотки только во время анимации.
+        if self.seek_expand.is_some() {
+            subscriptions.push(window::frames().map(|_| Message::SeekExpandTick));
+        }
+        // Кадры выезда и убирания панели управления музыкой.
+        if self.player_anim.is_some() {
+            subscriptions.push(window::frames().map(|_| Message::PlayerAnimTick));
+        }
+        // Кадры инерционного скролла нужны только пока идёт анимация;
+        // в покое подписка отсутствует и ресурсы не расходуются.
+        if self.has_active_scroll() {
+            subscriptions.push(window::frames().map(|_| Message::SmoothScrollTick));
+        }
+        // Непрерывная лёгкая анимация градиентов на кнопках; когда окно скрыто
+        // в трее, подписка не создаётся и ресурсы не расходуются.
+        if !self.window_hidden {
+            subscriptions.push(
+                iced::time::every(BUTTON_ANIM_INTERVAL).map(|_| Message::ButtonAnimTick),
             );
         }
         Subscription::batch(subscriptions)
@@ -1080,12 +1717,13 @@ impl App {
     fn window_event(
         event: event::Event,
         _status: event::Status,
-        _window: window::Id,
+        window_id: window::Id,
     ) -> Option<Message> {
         let event::Event::Window(window_event) = event else {
             return None;
         };
         match window_event {
+            window::Event::Opened { .. } => Some(Message::WindowAttached(Some(window_id))),
             window::Event::Moved(_) => Some(Message::WindowMoved),
             window::Event::Resized(size) => Some(Message::WindowResized(size)),
             window::Event::Focused => Some(Message::WindowFocusChanged(true)),
@@ -1114,6 +1752,7 @@ impl App {
             return None;
         }
         match key.as_ref() {
+            Key::Named(Named::Escape) => Some(Message::HotkeyEscape),
             Key::Named(Named::Space) => Some(Message::HotkeyPlayPause),
             Key::Named(Named::ArrowRight) => Some(Message::HotkeySeek(5.0)),
             Key::Named(Named::ArrowLeft) => Some(Message::HotkeySeek(-5.0)),
@@ -1122,6 +1761,31 @@ impl App {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        // Кадр анимации панели управления музыкой обрабатываем отдельно:
+        // по завершении просто снимаем активную анимацию.
+        if matches!(&message, Message::PlayerAnimTick) {
+            let now = Instant::now();
+            if self
+                .player_anim
+                .is_some_and(|anim| anim.is_finished(now))
+            {
+                self.player_anim = None;
+            }
+            return Task::none();
+        }
+        // Запоминаем видимость панели до обработки сообщения, чтобы затем
+        // плавно анимировать любое переключение между вкладками и настройками.
+        let before_visible = self.player_should_show();
+        let before_value = self.player_visibility_value(Instant::now());
+        let task = self.update_inner(message);
+        let after_visible = self.player_should_show();
+        if before_visible != after_visible {
+            self.start_player_anim(before_value, after_visible, Instant::now());
+        }
+        task
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ChooseFolder => {
                 if self.is_scanning {
@@ -1137,18 +1801,60 @@ impl App {
                     self.save_config();
                     self.local_scanned = false;
                     self.local_playlists.clear();
-                    self.scan_switches_to_local = true;
-                    self.is_scanning = true;
-                    self.show_progress("Сканирование папки");
-                    let provider = LocalProvider::new(Some(folder.clone()));
-                    return Task::perform(
-                        async move { MusicProvider::load(&provider, &folder) },
-                        Message::FolderScanned,
-                    );
+                    return self.start_local_scan(folder, true, "Сканирование песен");
                 }
             }
-            Message::FolderScanned(result) => {
+            Message::RefreshLocalLibrary => {
+                // Кнопка «Обновить» закрывает настройки и переключает на «Локально».
+                self.start_settings_spin(0.0);
+                self.show_settings = false;
+                if self.source != SourceKind::Local {
+                    self.clear_web_slot_bounds();
+                    self.stop_web_player();
+                }
+                self.source = SourceKind::Local;
+                self.config.last_source = "local".into();
+                self.save_config();
+                self.active_playlist = None;
+                self.dismiss_banner();
+                self.playlists = self.local_playlists.clone();
+                self.loading_playlists = false;
+                self.loading_tracks = false;
+                self.tracks = self.local_tracks.clone();
+                self.search_query.clear();
+                self.rebuild_visible();
+                self.send_command(AudioCommand::SetPlaylist(self.tracks.clone()));
+                if !self.local_tracks.is_empty() {
+                    self.active_playlist = Some("all".into());
+                }
+                if let Some(folder) = self.selected_folder.clone() {
+                    return self.start_local_scan(folder, true, "Сканирование песен");
+                }
+                self.show_error("Выберите папку с музыкой, чтобы обновить локальную библиотеку.");
+            }
+            Message::CancelLocalScan => {
+                if self.is_scanning {
+                    if let Some(cancel) = self.scan_cancel.take() {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    self.is_scanning = false;
+                    self.scan_switches_to_local = false;
+                    // Сдвигаем поколение, чтобы завершившийся позже результат
+                    // отменённой задачи не изменил состояние библиотеки.
+                    self.scan_serial = self.scan_serial.wrapping_add(1);
+                    if self.scan_serial == 0 {
+                        self.scan_serial = 1;
+                    }
+                    self.show_info(providers::LOCAL_SCAN_CANCELLED);
+                }
+            }
+            Message::FolderScanned(scan_id, result) => {
+                // Результат отменённой или заменённой новой задачей не применяем.
+                if scan_id != self.scan_serial || !self.is_scanning {
+                    return Task::none();
+                }
                 self.is_scanning = false;
+                self.scan_cancel = None;
                 let switch = std::mem::take(&mut self.scan_switches_to_local);
                 match result {
                     Ok(tracks) => {
@@ -1189,7 +1895,11 @@ impl App {
                     }
                     Err(error) => {
                         self.local_scanned = false;
-                        self.show_error(error);
+                        if error == providers::LOCAL_SCAN_CANCELLED {
+                            self.show_info(providers::LOCAL_SCAN_CANCELLED);
+                        } else {
+                            self.show_error(error);
+                        }
                     }
                 }
             }
@@ -1214,6 +1924,12 @@ impl App {
                 return Task::none();
             }
             Message::SelectSource(source) => {
+                // Выбор вкладки/иконки в сайдбаре всегда закрывает настройки,
+                // если они были открыты, и сразу применяет выбранный источник.
+                self.dismiss_track_details();
+                self.start_settings_spin(0.0);
+                self.show_settings = false;
+                self.reset_seek_expand();
                 // Скрытые в настройках источники нельзя выбрать даже программно.
                 if !self.config.source_enabled(source.key()) {
                     return Task::none();
@@ -1224,6 +1940,17 @@ impl App {
                 if source != previous_source {
                     self.clear_web_slot_bounds();
                     self.stop_web_player();
+                    // В сайдбаре запускаем перетекание активной подсветки
+                    // от старой кнопки к новой; в скрытом сайдбаре оно не нужно.
+                    self.source_switch_anim = if self.config.sidebar_mode == "hidden" {
+                        None
+                    } else {
+                        Some(SourceSwitchAnim {
+                            from: previous_source,
+                            to: source,
+                            started_at: Instant::now(),
+                        })
+                    };
                 }
                 self.source = source;
                 self.config.last_source = source.key().into();
@@ -1232,7 +1959,7 @@ impl App {
                 self.dismiss_banner();
                 if self.is_scanning {
                     // Сканирование продолжается в фоне — сохраняем индикатор процесса.
-                    self.show_progress("Сканирование папки");
+                    self.show_scan_progress();
                 }
                 self.playlists.clear();
                 self.loading_playlists = false;
@@ -1253,14 +1980,7 @@ impl App {
                             );
                         } else if !self.local_scanned && !self.is_scanning {
                             if let Some(folder) = self.selected_folder.clone() {
-                                self.scan_switches_to_local = true;
-                                self.is_scanning = true;
-                                self.show_progress("Сканирование папки");
-                                let provider = LocalProvider::new(Some(folder.clone()));
-                                return Task::perform(
-                                    async move { MusicProvider::load(&provider, &folder) },
-                                    Message::FolderScanned,
-                                );
+                                return self.start_local_scan(folder, true, "Сканирование песен");
                             }
                         } else if self.local_scanned && self.local_tracks.is_empty() {
                             self.show_error("В локальной папке не найдено аудиофайлов.");
@@ -1308,7 +2028,11 @@ impl App {
                     }
                 }
             }
-            Message::SelectPlaylist(playlist) => return self.load_playlist_tracks(playlist),
+            Message::SelectPlaylist(playlist) => {
+                self.start_settings_spin(0.0);
+                self.show_settings = false;
+                return self.load_playlist_tracks(playlist);
+            }
             Message::PlaylistTracksLoaded(source, result) => {
                 if self.source != source {
                     return Task::none();
@@ -1330,6 +2054,7 @@ impl App {
                 }
             }
             Message::PlayTrack(track) => {
+                self.dismiss_track_details();
                 self.seek_preview = None;
                 self.prefetch_requested = false;
                 self.upcoming_track_index = None;
@@ -1362,6 +2087,7 @@ impl App {
                 self.send_command(AudioCommand::SetRepeatMode(self.repeat_mode));
             }
             Message::Next => {
+                self.dismiss_track_details();
                 self.seek_preview = None;
                 self.prefetch_requested = false;
                 // Мгновенно показываем следующий трек, не дожидаясь дебаунса.
@@ -1377,6 +2103,7 @@ impl App {
                 self.sync_system_status();
             }
             Message::Prev => {
+                self.dismiss_track_details();
                 self.seek_preview = None;
                 self.prefetch_requested = false;
                 // В обычном порядке сразу показываем предыдущий трек.
@@ -1398,6 +2125,15 @@ impl App {
                 self.sync_system_status();
             }
             Message::SeekChanged(position) => {
+                // Нажатие или перетаскивание ползунка сразу раскрывает перемотку.
+                // Флаг перетаскивания нужен только для нажатия без предварительного
+                // наведения (например, касанием), чтобы не «залипать» после клавиш.
+                let now = Instant::now();
+                let from = self.seek_expand_value(now);
+                if !self.seek_hovered {
+                    self.seek_dragging = true;
+                }
+                self.start_seek_expand_anim(from, true, now);
                 if self.status.current_track.is_some() {
                     let duration = self.current_duration();
                     let position = if duration > 0.0 {
@@ -1417,6 +2153,28 @@ impl App {
                         self.sync_system_status();
                     }
                 }
+                // После отпускания ползунок остаётся раскрытым, пока курсор над зоной.
+                let now = Instant::now();
+                let from = self.seek_expand_value(now);
+                self.seek_dragging = false;
+                let expanded = self.seek_hovered;
+                self.start_seek_expand_anim(from, expanded, now);
+            }
+            Message::SeekHover(hovered) => {
+                let now = Instant::now();
+                let from = self.seek_expand_value(now);
+                self.seek_hovered = hovered;
+                let expanded = self.seek_hovered || self.seek_dragging;
+                self.start_seek_expand_anim(from, expanded, now);
+            }
+            Message::SeekExpandTick => {
+                let now = Instant::now();
+                if self
+                    .seek_expand
+                    .is_some_and(|anim| anim.is_finished(now))
+                {
+                    self.seek_expand = None;
+                }
             }
             Message::VolumeChanged(volume) => {
                 let volume = if volume.is_finite() {
@@ -1433,6 +2191,7 @@ impl App {
                 if self.themes.contains_key(&name) {
                     self.config.theme = name;
                     self.save_config();
+                    self.sync_theme_transition();
                     self.dismiss_banner();
                 }
             }
@@ -1440,6 +2199,7 @@ impl App {
                 self.config.custom_accent = accent.as_deref().and_then(normalize_hex_color);
                 self.accent_input = self.config.custom_accent.clone().unwrap_or_default();
                 self.save_config();
+                self.sync_theme_transition();
                 self.dismiss_banner();
             }
             Message::AccentInputChanged(value) => {
@@ -1458,11 +2218,13 @@ impl App {
                     self.config.custom_accent = None;
                     self.accent_input.clear();
                     self.save_config();
+                    self.sync_theme_transition();
                     self.dismiss_banner();
                 } else if let Some(color) = normalize_hex_color(value) {
                     self.accent_input = color.clone();
                     self.config.custom_accent = Some(color);
                     self.save_config();
+                    self.sync_theme_transition();
                     self.dismiss_banner();
                 } else {
                     self.show_error(
@@ -1503,6 +2265,9 @@ impl App {
                 };
                 // Поддерживаем устаревший флаг синхронизированным с новым режимом.
                 self.config.show_sidebar = self.config.sidebar_mode != "hidden";
+                // При смене режима сайдбара геометрия кнопок меняется,
+                // поэтому незавершённую анимацию переключения сбрасываем.
+                self.source_switch_anim = None;
                 self.save_config();
                 self.dismiss_banner();
                 // Ширина области под веб-плеер изменилась — пересчитываем BOUNDS.
@@ -1515,9 +2280,20 @@ impl App {
                     _ => "normal".to_string(),
                 };
                 self.save_config();
+                self.sync_theme_transition();
                 self.dismiss_banner();
                 // Размеры элементов изменились — пересчитываем область WebSlot.
                 self.refresh_web_slot_geometry();
+            }
+            Message::SelectButtonShape(shape) => {
+                self.config.button_shape = match shape.trim().to_lowercase().as_str() {
+                    "rounded" => "rounded".to_string(),
+                    "round" => "round".to_string(),
+                    _ => "drop".to_string(),
+                };
+                set_button_shape(&self.config.button_shape);
+                self.save_config();
+                self.dismiss_banner();
             }
             Message::SelectWindowEffect(effect) => {
                 self.config.window_effect = match effect.trim().to_lowercase().as_str() {
@@ -1525,6 +2301,7 @@ impl App {
                     _ => WINDOW_EFFECT_NONE.to_string(),
                 };
                 self.save_config();
+                self.sync_theme_transition();
                 self.dismiss_banner();
             }
             Message::WindowOpacityChanged(opacity) => {
@@ -1532,6 +2309,8 @@ impl App {
                 if self.config.window_effect == WINDOW_EFFECT_GLASS && opacity.is_finite() {
                     self.config.window_opacity = opacity.clamp(WINDOW_OPACITY_MIN, WINDOW_OPACITY_MAX);
                     self.save_config();
+                    // Прозрачность подложки меняется мгновенно вслед за ползунком.
+                    self.apply_theme_immediately();
                     self.dismiss_banner();
                 }
             }
@@ -1543,6 +2322,12 @@ impl App {
                     self.show_info("Должен остаться хотя бы один источник в меню.");
                     return Task::none();
                 }
+                // Запускаем анимацию бегунка до изменения состояния в конфиге.
+                self.start_switch_anim(
+                    SwitchKey::Source(key),
+                    currently_enabled,
+                    !currently_enabled,
+                );
                 if currently_enabled {
                     self.config.enabled_sources.retain(|item| item != key);
                 } else {
@@ -1604,11 +2389,34 @@ impl App {
                     }
                 }
             }
+            Message::ThemeAnimTick => {
+                let now = Instant::now();
+                if let Some(anim) = self.theme_anim {
+                    if anim.is_finished(now) {
+                        // Анимация завершена: фиксируем конечные палитру и градиент,
+                        // после чего подписка на кадры окна автоматически снимается.
+                        self.palette_shown = anim.to_palette;
+                        self.gradient_shown = anim.to_gradient;
+                        self.theme_anim = None;
+                    } else {
+                        self.palette_shown = self.palette_at(now);
+                        self.gradient_shown = self.gradient_frame_at(now);
+                    }
+                }
+            }
             Message::OpenSettings => {
+                // Повторный клик по шестерёнке закрывает настройки и возвращает
+                // на предыдущую вкладку (источник).
+                if self.show_settings {
+                    return self.update(Message::CloseSettings);
+                }
+                self.dismiss_track_details();
                 // Процесс веб-плеера не завершаем: музыка из онлайн-сервиса
                 // продолжает играть в фоне, а окно WebView2 временно скрывается.
                 self.cancel_web_auto_reload();
+                self.start_settings_spin(SETTINGS_SPIN_ANGLE);
                 self.show_settings = true;
+                self.reset_seek_expand();
                 if self.web_player.is_some() {
                     self.set_web_visible(false);
                 }
@@ -1617,6 +2425,7 @@ impl App {
                 self.dismiss_banner();
             }
             Message::CloseSettings => {
+                self.start_settings_spin(0.0);
                 self.show_settings = false;
                 self.dismiss_banner();
                 if self.window_hidden {
@@ -1656,52 +2465,14 @@ impl App {
                     self.schedule_web_player(&url);
                 }
             }
-            Message::ReloadConfig => {
-                let mut config = AppConfig::load_or_create(CONFIG_PATH);
-                let themes = load_themes(THEMES_DIR);
-                self.themes = themes;
-                if !self.themes.contains_key(&config.theme) {
-                    config.theme = fallback_theme_name(&self.themes);
-                }
-                self.selected_folder = config.local_music_dir.clone().map(PathBuf::from);
-                self.local_tracks.clear();
-                self.local_playlists.clear();
-                self.local_scanned = false;
-                self.startup_local_pending = self.selected_folder.is_some();
-                if self.source == SourceKind::Local {
-                    self.tracks.clear();
-                    self.visible.clear();
-                    self.playlists.clear();
-                }
-                self.config = config;
-                self.accent_input = self.config.custom_accent.clone().unwrap_or_default();
-                // Если после перечитывания активный источник оказался выключен,
-                // переключимся на первый доступный из включённых.
-                let current_source_disabled = !self.config.source_enabled(self.source.key());
-                let reloaded_volume = self.config.volume.clamp(0.0, 1.0);
-                self.status.volume = reloaded_volume;
-                self.send_command(AudioCommand::SetVolume(reloaded_volume));
-                self.send_command(AudioCommand::SetCacheSettings {
-                    enabled: self.config.audio_cache_enabled,
-                    limit_mb: self.config.audio_cache_limit_mb,
-                });
-                self.cache_size_bytes = cache::cache_size_bytes();
-                self.last_cache_refresh = Instant::now();
-                self.system_sync_dirty = true;
-                self.dismiss_banner();
-                self.sync_system_status();
-                if current_source_disabled {
-                    if let Some(next_key) = self.config.enabled_sources.first().cloned() {
-                        let task = self.update(Message::SelectSource(SourceKind::from_key(&next_key)));
-                        self.refresh_web_slot_geometry();
-                        return task;
-                    }
-                }
-                // В конфиге могли измениться режим сайдбара, плотность или
-                // состояние верхней панели — сразу пересчитываем область WebSlot.
-                self.refresh_web_slot_geometry();
-            }
             Message::WindowCloseRequested(id) => {
+                // Не оставляем открытую карточку трека при закрытии окна.
+                self.track_details_open = false;
+                self.track_details_anim = None;
+                // Не теряем изменённый размер окна при быстром закрытии после ресайза.
+                if self.window_size_dirty {
+                    self.save_config();
+                }
                 // При сворачивании в трей или закрытии окна выгружаем WebView2 из памяти.
                 if self.config.minimize_to_tray {
                     self.window_hidden = true;
@@ -1711,10 +2482,62 @@ impl App {
                 self.shutdown_integrations();
                 return window::close(id);
             }
+            Message::WindowAttached(id) => {
+                if let Some(id) = id {
+                    self.window_id = Some(id);
+                    if let Some(hwnd) = self.main_hwnd {
+                        self.maximized = main_window_is_maximized(hwnd);
+                    } else {
+                        return window::get_maximized(id).map(Message::WindowMaximizedChanged);
+                    }
+                }
+            }
+            Message::TitleBarPressed => {
+                let now = Instant::now();
+                let is_double_click = self.title_bar_last_press.is_some_and(|at| {
+                    now.saturating_duration_since(at) <= Duration::from_millis(450)
+                });
+                if is_double_click {
+                    self.title_bar_last_press = None;
+                    return self.toggle_maximize_window();
+                }
+                self.title_bar_last_press = Some(now);
+                if let Some(id) = self.window_id {
+                    return window::drag(id);
+                }
+            }
+            Message::TitleBarMinimize => {
+                if let Some(id) = self.window_id {
+                    return window::minimize(id, true);
+                }
+            }
+            Message::TitleBarToggleMaximize => {
+                return self.toggle_maximize_window();
+            }
+            Message::TitleBarClose => {
+                if let Some(id) = self.window_id {
+                    return self.update(Message::WindowCloseRequested(id));
+                }
+            }
+            Message::WindowMaximizedChanged(maximized) => {
+                self.maximized = maximized;
+                self.update_window_rounding();
+            }
+            Message::WindowResizeStart(direction) => {
+                // Изменение размера за край ведёт сама Windows; в развёрнутом окне оно не нужно.
+                if !self.maximized {
+                    if let Some(hwnd) = self.main_hwnd {
+                        start_native_window_resize(hwnd, direction);
+                    }
+                }
+            }
             Message::MediaWindowHandle(hwnd) => {
                 self.media_window_requested = false;
                 if let Some(hwnd) = hwnd {
                     self.main_hwnd = Some(hwnd);
+                    self.maximized = main_window_is_maximized(hwnd);
+                    // Сразу применяем скругление внешних углов окна.
+                    self.update_window_rounding();
                 }
                 if cfg!(target_os = "windows") && hwnd.is_none() {
                     return Task::none();
@@ -1732,12 +2555,16 @@ impl App {
                 return self.handle_media_control(event);
             }
             Message::ToggleMinimizeToTray => {
-                self.config.minimize_to_tray = !self.config.minimize_to_tray;
+                let current = self.config.minimize_to_tray;
+                self.start_switch_anim(SwitchKey::MinimizeToTray, current, !current);
+                self.config.minimize_to_tray = !current;
                 self.save_config();
                 self.dismiss_banner();
             }
             Message::ToggleDiscordRpc => {
-                self.config.discord_rpc = !self.config.discord_rpc;
+                let current = self.config.discord_rpc;
+                self.start_switch_anim(SwitchKey::DiscordRpc, current, !current);
+                self.config.discord_rpc = !current;
                 self.save_config();
                 self.dismiss_banner();
                 self.sync_system_status();
@@ -1751,25 +2578,20 @@ impl App {
             Message::HotkeyFocusSearch => {
                 return text_input::focus(text_input::Id::new("library-search"));
             }
-            Message::ToggleAudioCache => {
-                self.config.audio_cache_enabled = !self.config.audio_cache_enabled;
-                self.save_config();
-                self.dismiss_banner();
-                self.send_command(AudioCommand::SetCacheSettings {
-                    enabled: self.config.audio_cache_enabled,
-                    limit_mb: self.config.audio_cache_limit_mb,
-                });
-            }
             Message::ToggleAdguard => {
                 self.dismiss_banner();
-                self.config.enable_adguard = !self.config.enable_adguard;
+                let current = self.config.enable_adguard;
+                self.start_switch_anim(SwitchKey::Adguard, current, !current);
+                self.config.enable_adguard = !current;
                 self.save_config();
                 // Если веб-плеер открыт, перезапускаем его для немедленного применения.
                 self.restart_web_player_if_active();
             }
             Message::ToggleVkStyles => {
                 self.dismiss_banner();
-                self.config.enable_vkstyles = !self.config.enable_vkstyles;
+                let current = self.config.enable_vkstyles;
+                self.start_switch_anim(SwitchKey::VkStyles, current, !current);
+                self.config.enable_vkstyles = !current;
                 self.save_config();
                 // Если веб-плеер открыт, перезапускаем его для немедленного применения.
                 self.restart_web_player_if_active();
@@ -1780,9 +2602,180 @@ impl App {
             Message::BannerAnimTick => {
                 self.advance_banner_animation();
             }
-            Message::ClearAudioCache => {
+            Message::ButtonAnimTick => {}
+            Message::SourceSwitchAnimTick => {
+                if let Some(anim) = self.source_switch_anim {
+                    if Instant::now().saturating_duration_since(anim.started_at)
+                        >= SOURCE_SWITCH_ANIM_DURATION
+                    {
+                        self.source_switch_anim = None;
+                    }
+                }
+            }
+            Message::SwitchAnimTick => {
+                let now = Instant::now();
+                self.switch_anims.retain(|_, anim| {
+                    now.saturating_duration_since(anim.started_at) < SWITCH_ANIM_DURATION
+                });
+            }
+            Message::SettingsAnimTick => {
+                if let Some(anim) = self.settings_spin {
+                    if Instant::now().saturating_duration_since(anim.started_at)
+                        >= SETTINGS_SPIN_DURATION
+                    {
+                        self.settings_spin = None;
+                    }
+                }
+            }
+            Message::SmoothScrollWheel { area, delta_y } => {
+                let now = Instant::now();
+                self.scroll_state_mut(area).scroll_by_wheel(delta_y, now);
+            }
+            Message::SmoothScrollStop { area } => {
+                self.scroll_state_mut(area).stop();
+            }
+            Message::SmoothScrollViewport {
+                area,
+                y,
+                max_scroll_y,
+            } => {
+                self.scroll_state_mut(area)
+                    .sync_from_viewport(y, max_scroll_y);
+            }
+            Message::SmoothScrollTick => {
+                let now = Instant::now();
+                let mut tasks = Vec::new();
+                for area in [
+                    SmoothScrollArea::Library,
+                    SmoothScrollArea::Settings,
+                    SmoothScrollArea::Playlists,
+                ] {
+                    let state = self.scroll_state_mut(area);
+                    if state.tick(now).is_some() {
+                        tasks.push(state.scroll_task());
+                    }
+                }
+                return Task::batch(tasks);
+            }
+            Message::OpenAbout => {
+                if !self.about_overlay_visible() && !self.track_details_overlay_visible() {
+                    self.about_open = true;
+                    // Встроенный браузер — отдельное нативное окно, поэтому на
+                    // время показа оверлея его прячем. Пока оно скрывается,
+                    // выдерживаем короткую паузу, чтобы анимация не прошла
+                    // под перекрывающим её окном браузера.
+                    let delay = if self.web_player.is_some() && self.web_sent_visible == Some(true)
+                    {
+                        ABOUT_WEB_HIDE_DELAY
+                    } else {
+                        Duration::ZERO
+                    };
+                    self.about_anim = Some(AboutAnim {
+                        started_at: Instant::now() + delay,
+                        opening: true,
+                    });
+                    self.dismiss_banner();
+                    if self.web_player.is_some() {
+                        self.set_web_visible(false);
+                    }
+                }
+            }
+            Message::CloseAbout => {
+                if self.about_open || self.about_anim.is_some_and(|anim| anim.opening) {
+                    self.about_open = false;
+                    self.about_anim = Some(AboutAnim {
+                        started_at: Instant::now(),
+                        opening: false,
+                    });
+                    self.dismiss_banner();
+                }
+            }
+            Message::AboutAnimTick => {
+                if let Some(anim) = self.about_anim {
+                    if Instant::now().saturating_duration_since(anim.started_at)
+                        >= ABOUT_ANIM_DURATION
+                    {
+                        self.about_anim = None;
+                        if !anim.opening {
+                            // Возвращаем веб-плеер после завершения анимации закрытия.
+                            self.sync_web_player();
+                            if self.web_player.is_some() {
+                                self.set_web_visible(true);
+                            }
+                        }
+                    }
+                }
+            }
+            Message::AboutNoop => {}
+            Message::OpenTrackDetails => {
+                if !self.track_details_overlay_visible()
+                    && !self.about_overlay_visible()
+                    && !self.show_settings
+                    && self.status.current_track.is_some()
+                {
+                    // Как и у окна «О программе», WebView2 — отдельное нативное окно:
+                    // на время показа карточки прячем его и даём короткую паузу.
+                    let delay = if self.web_player.is_some() && self.web_sent_visible == Some(true)
+                    {
+                        TRACK_DETAILS_WEB_HIDE_DELAY
+                    } else {
+                        Duration::ZERO
+                    };
+                    self.track_details_open = true;
+                    self.track_details_anim = Some(TrackDetailsAnim {
+                        started_at: Instant::now() + delay,
+                        opening: true,
+                    });
+                    self.dismiss_banner();
+                    if self.web_player.is_some() {
+                        self.set_web_visible(false);
+                    }
+                }
+            }
+            Message::CloseTrackDetails => {
+                if self.track_details_open
+                    || self.track_details_anim.is_some_and(|anim| anim.opening)
+                {
+                    self.track_details_open = false;
+                    self.track_details_anim = Some(TrackDetailsAnim {
+                        started_at: Instant::now(),
+                        opening: false,
+                    });
+                    self.dismiss_banner();
+                }
+            }
+            Message::TrackDetailsAnimTick => {
+                if let Some(anim) = self.track_details_anim {
+                    if Instant::now().saturating_duration_since(anim.started_at)
+                        >= TRACK_DETAILS_ANIM_DURATION
+                    {
+                        self.track_details_anim = None;
+                        if !anim.opening {
+                            // Возвращаем веб-плеер только если ему можно быть видимым.
+                            self.sync_web_player();
+                            if self.web_player.is_some() {
+                                let visible = self.web_should_be_visible();
+                                self.set_web_visible(visible);
+                            }
+                        }
+                    }
+                }
+            }
+            Message::TrackDetailsNoop => {}
+            Message::HotkeyEscape => {
+                if self.track_details_overlay_visible() {
+                    if self.track_details_open
+                        || self.track_details_anim.is_some_and(|anim| anim.opening)
+                    {
+                        return self.update(Message::CloseTrackDetails);
+                    }
+                } else if self.about_overlay_visible() {
+                    return self.update(Message::CloseAbout);
+                }
+            }
+            Message::ClearCoverCache => {
                 match cache::clear_cache() {
-                    Ok(()) => self.show_info("Кэш аудио и обложек очищен."),
+                    Ok(()) => self.show_info("Кэш обложек очищен."),
                     Err(error) => self.show_error(format!("Не удалось очистить кэш: {error}")),
                 }
                 self.cache_size_bytes = cache::cache_size_bytes();
@@ -1895,10 +2888,19 @@ impl App {
                 self.refresh_web_slot_geometry();
             }
             Message::WindowMoved => {
+                // Перетаскивание окна завершено — сбрасываем ожидание двойного клика.
+                self.title_bar_last_press = None;
+                if let Some(hwnd) = self.main_hwnd {
+                    self.maximized = main_window_is_maximized(hwnd);
+                }
+                self.update_window_rounding();
                 // Достраиваем экранные координаты WebSlot с учётом нового положения окна.
                 self.sync_web_player();
             }
             Message::WindowFocusChanged(focused) => {
+                if let Some(hwnd) = self.main_hwnd {
+                    self.maximized = main_window_is_maximized(hwnd);
+                }
                 // Клик по дочернему окну WebView2 тоже снимает фокус с главного окна,
                 // поэтому считаем окно активным, если фокус у нашего же владельца.
                 let effectively_focused = focused
@@ -1916,6 +2918,23 @@ impl App {
             }
             Message::WindowResized(size) => {
                 self.window_size = size;
+                if let Some(hwnd) = self.main_hwnd {
+                    self.maximized = main_window_is_maximized(hwnd);
+                }
+                // После изменения размеров пересчитываем скругление окна.
+                self.update_window_rounding();
+                // При сворачивании Windows может прислать нулевой или слишком
+                // маленький размер — его не сохраняем, чтобы не затереть нормальный.
+                if size.width >= WINDOW_WIDTH_MIN
+                    && size.height >= WINDOW_HEIGHT_MIN
+                    && size.width <= WINDOW_WIDTH_MAX
+                    && size.height <= WINDOW_HEIGHT_MAX
+                {
+                    self.config.window_width = size.width.round();
+                    self.config.window_height = size.height.round();
+                    self.window_size_dirty = true;
+                    self.window_resized_at = Some(Instant::now());
+                }
                 if self.source.is_web() && !self.show_settings && !self.window_hidden {
                     let visible = self.web_should_be_visible();
                     self.set_web_visible(visible);
@@ -1939,6 +2958,9 @@ impl App {
                         TrayAction::TogglePause => return self.update(Message::TogglePause),
                         TrayAction::Next => return self.update(Message::Next),
                         TrayAction::Quit => {
+                            if self.window_size_dirty {
+                                self.save_config();
+                            }
                             self.shutdown_integrations();
                             return iced::exit();
                         }
@@ -1948,8 +2970,23 @@ impl App {
                     self.cache_size_bytes = cache::cache_size_bytes();
                     self.last_cache_refresh = Instant::now();
                 }
+                // Отложенно сохраняем размер окна, когда пользователь закончил
+                // изменять его перетаскиванием.
+                if self.window_size_dirty
+                    && self
+                        .window_resized_at
+                        .is_some_and(|at| at.elapsed() >= WINDOW_SIZE_SAVE_DELAY)
+                {
+                    self.save_config();
+                }
                 let mut tasks: Vec<Task<Message>> = Vec::new();
                 self.sync_cover(&mut tasks);
+                if self.window_id.is_none() {
+                    tasks.push(window::get_latest().map(Message::WindowAttached));
+                }
+                if let Some(hwnd) = self.main_hwnd {
+                    self.maximized = main_window_is_maximized(hwnd);
+                }
                 if !self.media_ready && !self.media_window_requested {
                     self.media_window_requested = true;
                     tasks.push(window::get_latest().then(|id| match id {
@@ -1963,14 +3000,9 @@ impl App {
                     self.startup_local_pending = false;
                     if let Some(folder) = self.selected_folder.clone() {
                         if !self.is_scanning {
-                            self.is_scanning = true;
-                            self.scan_switches_to_local = false;
-                            self.show_progress("Сканирование сохранённой папки");
-                            let provider = LocalProvider::new(Some(folder.clone()));
-                            tasks.push(Task::perform(
-                                async move { MusicProvider::load(&provider, &folder) },
-                                Message::FolderScanned,
-                            ));
+                            let scan_task =
+                                self.start_local_scan(folder, false, "Сканирование песен");
+                            tasks.push(scan_task);
                         }
                     }
                 }
@@ -1978,6 +3010,8 @@ impl App {
                     return Task::batch(tasks);
                 }
             }
+            // Кадры анимации панели управления обрабатываются в публичном `update`.
+            Message::PlayerAnimTick => {}
         }
         Task::none()
     }
@@ -2000,8 +3034,15 @@ impl App {
     }
 
     fn save_config(&mut self) {
-        if let Err(error) = self.config.save(CONFIG_PATH) {
-            self.show_error(format!("Не удалось сохранить config.toml: {error}"));
+        match self.config.save(CONFIG_PATH) {
+            Ok(()) => {
+                // Успешная запись фиксирует и текущий размер окна.
+                self.window_size_dirty = false;
+                self.window_resized_at = None;
+            }
+            Err(error) => {
+                self.show_error(format!("Не удалось сохранить config.toml: {error}"));
+            }
         }
     }
 
@@ -2027,23 +3068,130 @@ impl App {
             self.config.theme = fallback_theme_name(&self.themes);
             self.save_config();
         }
+        // После hot-reload/смены fallback-темы цвета плавно перетекают к новым.
+        self.sync_theme_transition();
     }
 
-    fn palette(&self) -> Palette {
+    /// Целевая палитра для текущих настроек (без учёта промежуточных кадров анимации).
+    ///
+    /// В режиме «Стекло» подложки панелей полупрозрачны: сквозь них просвечивает
+    /// встроенный градиент, нарисованный на корне окна.
+    fn target_palette(&self) -> Palette {
         let fallback = ThemeConfig::default();
         let theme = self.themes.get(&self.config.theme).unwrap_or(&fallback);
         let custom_accent = self.config.custom_accent.as_deref().and_then(parse_hex);
         let mut palette =
             Palette::from_theme(theme, custom_accent, self.config.density_scale());
-        // В режиме «Стекло» подложки панелей становятся полупрозрачными: сквозь них
-        // просвечивает встроенный градиент, нарисованный на корне окна.
-        if self.config.window_effect == WINDOW_EFFECT_GLASS {
+        if self.glass_target() {
             let opacity = self.window_opacity();
             palette.glass = true;
             palette.bg.a = opacity;
             palette.surface.a = opacity;
         }
         palette
+    }
+
+    /// Включён ли в настройках режим градиента (целевое состояние).
+    fn glass_target(&self) -> bool {
+        self.config.window_effect == WINDOW_EFFECT_GLASS
+    }
+
+    /// Целевой кадр градиента для текущих настроек: цвета активной темы и акцента,
+    /// а также видимость слоя (1.0 в режиме «Градиент», 0.0 в обычном режиме).
+    fn target_gradient_frame(&self) -> GradientFrame {
+        GradientFrame {
+            colors: GradientColors::from_palette(self.target_palette()),
+            opacity: if self.glass_target() { 1.0 } else { 0.0 },
+        }
+    }
+
+    /// Текущий кадр градиента в момент `now`: промежуточный при активной
+    /// анимации или последний показанный в состоянии покоя.
+    fn gradient_frame_at(&self, now: Instant) -> GradientFrame {
+        match self.theme_anim {
+            Some(anim) => anim.gradient_at(now),
+            None => self.gradient_shown,
+        }
+    }
+
+    /// Нужно ли в момент `now` рисовать слой «Стекло»: градиент и полупрозрачные панели.
+    ///
+    /// Помимо включённого в настройках режима слой остаётся видимым, пока
+    /// доигрывается плавное растворение градиента после переключения на «Обычный».
+    fn glass_layer_visible_at(&self, now: Instant) -> bool {
+        self.glass_target() || self.gradient_frame_at(now).opacity > 0.0
+    }
+
+    /// Текущая палитра в момент `now`: промежуточная при активной анимации
+    /// или последняя показанная в состоянии покоя.
+    ///
+    /// Именно её использует `view`, поэтому при смене темы плавно перетекают
+    /// не только цвета градиента, но и фон, панели, текст, акцент и границы.
+    fn palette_at(&self, now: Instant) -> Palette {
+        match self.theme_anim {
+            Some(anim) => {
+                let mut palette = anim.palette_at(now);
+                palette.glass = self.glass_layer_visible_at(now);
+                palette
+            }
+            None => self.palette_shown,
+        }
+    }
+
+    fn palette(&self) -> Palette {
+        self.palette_at(Instant::now())
+    }
+
+    /// Мгновенно применяет целевую палитру без анимации (например, при
+    /// перетаскивании ползунка прозрачности, чтобы интерфейс не отставал).
+    fn apply_theme_immediately(&mut self) {
+        self.palette_shown = self.target_palette();
+        self.gradient_shown = self.target_gradient_frame();
+        self.theme_anim = None;
+    }
+
+    /// Плавно переводит палитру и градиент к цветам актуальной темы и акцента.
+    ///
+    /// Вызывается после любого изменения темы, акцентного цвета или эффекта окна.
+    /// Если анимация уже идёт, стартовой точкой становится её текущий промежуточный
+    /// кадр — поэтому быстрые клики подряд не дают визуального рывка.
+    fn sync_theme_transition(&mut self) {
+        let now = Instant::now();
+        let target_palette = self.target_palette();
+        let target_gradient = GradientFrame {
+            colors: GradientColors::from_palette(target_palette),
+            opacity: if self.glass_target() { 1.0 } else { 0.0 },
+        };
+        if let Some(anim) = self.theme_anim {
+            if anim.to_palette == target_palette && anim.to_gradient == target_gradient {
+                // Анимация уже ведёт к этой цели (например, повторный выбор той же темы).
+                if anim.is_finished(now) {
+                    self.palette_shown = anim.to_palette;
+                    self.gradient_shown = anim.to_gradient;
+                    self.theme_anim = None;
+                }
+                return;
+            }
+        }
+        let from_palette = self.palette_at(now);
+        let from_gradient = self.gradient_frame_at(now);
+        // Цвета и градиент уже совпадают с целью (например, изменилась только
+        // плотность интерфейса) — просто фиксируем новую палитру без анимации.
+        if from_palette.colors_eq(&target_palette) && from_gradient == target_gradient {
+            self.palette_shown = target_palette;
+            self.gradient_shown = target_gradient;
+            self.theme_anim = None;
+            return;
+        }
+        self.palette_shown = from_palette;
+        self.gradient_shown = from_gradient;
+        self.theme_anim = Some(ThemeAnim {
+            from_palette,
+            to_palette: target_palette,
+            from_gradient,
+            to_gradient: target_gradient,
+            started_at: now,
+        });
     }
 
     /// Возвращает безопасную прозрачность подложки окна в диапазоне 0.45–0.95.
@@ -2083,8 +3231,164 @@ impl App {
         let _ = self.try_web_command(&command);
     }
 
+    /// Переключает развёрнутое состояние окна и сразу обновляет иконку кнопки.
+    fn toggle_maximize_window(&mut self) -> Task<Message> {
+        let Some(id) = self.window_id else {
+            return Task::none();
+        };
+        self.maximized = !self.maximized;
+        self.title_bar_last_press = None;
+        window::toggle_maximize(id)
+    }
+
+    /// Кнопки окна поверх правого верхнего угла рабочей области без отдельной
+    /// полосы: небольшая зона перетаскивания и три компактные кнопки.
+    fn view_window_controls<'a>(&self, p: Palette) -> Element<'a, Message> {
+        let (button_height, button_width, icon_size, _) = window_controls_metrics(p);
+        let top = (3.0 * p.density).clamp(2.0, 4.0);
+
+        let drag_area: Element<'a, Message> = MouseArea::new(
+            container(horizontal_space())
+                .width(Length::Fixed(WINDOW_DRAG_HANDLE_WIDTH))
+                .height(Length::Fixed(button_height)),
+        )
+        .on_press(Message::TitleBarPressed)
+        .interaction(mouse::Interaction::None)
+        .into();
+
+        let maximize_icon = if self.maximized {
+            icons::restore_icon(p.text, icon_size)
+        } else {
+            icons::maximize_icon(p.text, icon_size)
+        };
+        let controls = row![
+            drag_area,
+            title_bar_button(
+                p,
+                icons::minimize_icon(p.text, icon_size),
+                Message::TitleBarMinimize,
+                button_width,
+                button_height,
+            ),
+            title_bar_button(
+                p,
+                maximize_icon,
+                Message::TitleBarToggleMaximize,
+                button_width,
+                button_height,
+            ),
+            title_bar_button(
+                p,
+                icons::close_icon(p.text, icon_size),
+                Message::TitleBarClose,
+                button_width,
+                button_height,
+            ),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+
+        container(controls)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Right)
+            .align_y(Alignment::Start)
+            .padding(Padding {
+                top,
+                right: WINDOW_CONTROLS_RIGHT_PADDING,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .into()
+    }
+
+    /// Добавляет невидимые краевые зоны изменения размера: при `decorations: false`
+    /// Windows не даёт нативной рамки, поэтому ресайз запускается через Win32.
+    fn view_window_resize_edges<'a>(
+        &self,
+        base: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        if self.maximized || !cfg!(target_os = "windows") {
+            return base;
+        }
+        let edge = 5.0;
+        let corner = 10.0;
+        Stack::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(base)
+            .push(window_resize_zone(
+                ResizeDirection::Left,
+                mouse::Interaction::ResizingHorizontally,
+                Length::Fixed(edge),
+                Length::Fill,
+                Horizontal::Left,
+                Alignment::Center,
+            ))
+            .push(window_resize_zone(
+                ResizeDirection::Right,
+                mouse::Interaction::ResizingHorizontally,
+                Length::Fixed(edge),
+                Length::Fill,
+                Horizontal::Right,
+                Alignment::Center,
+            ))
+            .push(window_resize_zone(
+                ResizeDirection::Top,
+                mouse::Interaction::ResizingVertically,
+                Length::Fill,
+                Length::Fixed(edge),
+                Horizontal::Center,
+                Alignment::Start,
+            ))
+            .push(window_resize_zone(
+                ResizeDirection::Bottom,
+                mouse::Interaction::ResizingVertically,
+                Length::Fill,
+                Length::Fixed(edge),
+                Horizontal::Center,
+                Alignment::End,
+            ))
+            .push(window_resize_zone(
+                ResizeDirection::TopLeft,
+                mouse::Interaction::ResizingDiagonallyDown,
+                Length::Fixed(corner),
+                Length::Fixed(corner),
+                Horizontal::Left,
+                Alignment::Start,
+            ))
+            .push(window_resize_zone(
+                ResizeDirection::TopRight,
+                mouse::Interaction::ResizingDiagonallyUp,
+                Length::Fixed(corner),
+                Length::Fixed(corner),
+                Horizontal::Right,
+                Alignment::Start,
+            ))
+            .push(window_resize_zone(
+                ResizeDirection::BottomLeft,
+                mouse::Interaction::ResizingDiagonallyUp,
+                Length::Fixed(corner),
+                Length::Fixed(corner),
+                Horizontal::Left,
+                Alignment::End,
+            ))
+            .push(window_resize_zone(
+                ResizeDirection::BottomRight,
+                mouse::Interaction::ResizingDiagonallyDown,
+                Length::Fixed(corner),
+                Length::Fixed(corner),
+                Horizontal::Right,
+                Alignment::End,
+            ))
+            .into()
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
-        let p = self.palette();
+        // Единая точка отсчёта для палитры и градиента на этот кадр: во время
+        // анимации смены оформления обе величины берутся из промежуточного кадра.
+        let now = Instant::now();
+        let p = self.palette_at(now);
         let central = if self.show_settings {
             self.view_settings(p)
         } else if self.source.is_web() {
@@ -2099,61 +3403,891 @@ impl App {
         }
         .width(Length::Fill)
         .height(Length::Fill);
-        // На онлайн-вкладках панель локального плеера полностью скрыта, чтобы
-        // не дублировать управление веб-плеера и отдать ему всю высоту окна.
-        let content = if self.source.is_web() && !self.show_settings {
+        // В настройках и на онлайн-вкладках панель плеера плавно уезжает за край
+        // окна: при положении сверху — вверх, при положении снизу — вниз.
+        let player_visible = self.player_should_show();
+        let player_visibility = self.player_visibility_value(now).clamp(0.0, 1.0);
+        let content: Element<'_, Message> = if !player_visible && player_visibility <= 0.001 {
             column![main]
         } else {
-            let player = self.view_player(p);
-            if self.config.player_position == "top" {
+            let player_top = self.config.player_position == "top";
+            // Для верхней панели содержимое прижимается к нижней границе слота
+            // (уезжает вверх), для нижней — к верхней (уезжает вниз).
+            let player: Element<'_, Message> =
+                Element::new(PlayerSlot::new(self.view_player(p), player_visibility, player_top));
+            if player_top {
                 column![player, main]
             } else {
                 column![main, player]
             }
         }
         .width(Length::Fill)
-        .height(Length::Fill);
-        // В обычном режиме корень заливается цветом темы, а в режиме «Стекло» —
-        // плавным градиентом из цветов темы с акцентным свечением в углу.
-        let root_style = if self.config.window_effect == WINDOW_EFFECT_GLASS {
-            container::Style {
-                background: Some(Background::Gradient(glass_gradient(p))),
-                text_color: Some(p.text),
-                ..Default::default()
-            }
-        } else {
-            container::Style {
-                background: Some(Background::Color(opaque(p.bg))),
-                text_color: Some(p.text),
-                ..Default::default()
-            }
-        };
-        container(content)
+        .height(Length::Fill)
+        .into();
+        // Оверлеи перекрывают рабочую область, а кнопки окна всегда остаются
+        // поверх неё в правом верхнем углу — без отдельной полосы.
+        let workspace = self.view_about_overlay(p, now, content);
+        let workspace = self.view_track_details_overlay(p, now, workspace);
+        let body = Stack::new()
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(move |_| root_style.clone())
+            .push(workspace)
+            .push(self.view_window_controls(p));
+        // В обычном режиме корень заливается цветом темы, а в режиме «Стекло» —
+        // плавным градиентом из цветов темы с акцентным свечением в углах.
+        // Во время анимации и палитра, и кадр градиента интерполируются между
+        // старым и новым состоянием (цвета текста, панелей и фона — тоже).
+        let (root_style, corner_style) = if self.glass_layer_visible_at(now) {
+            let frame = self.gradient_frame_at(now);
+            (
+                container::Style {
+                    background: Some(Background::Gradient(frame.to_gradient())),
+                    text_color: Some(p.text),
+                    ..Default::default()
+                },
+                container::Style {
+                    background: Some(Background::Gradient(frame.to_corner_gradient())),
+                    text_color: Some(p.text),
+                    ..Default::default()
+                },
+            )
+        } else {
+            (
+                container::Style {
+                    background: Some(Background::Color(opaque(p.bg))),
+                    text_color: Some(p.text),
+                    ..Default::default()
+                },
+                container::Style::default(),
+            )
+        };
+        // Вложенный контейнер рисует дополнительное свечение поверх основного
+        // градиента, но под содержимым окна.
+        let base: Element<'_, Message> = container(
+            container(body)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| corner_style.clone()),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| root_style.clone())
+        .into();
+        self.view_window_resize_edges(base)
+    }
+
+    /// Накладывает поверх интерфейса окно «О программе» с плавным полётом
+    /// логотипа из сайдбара в центр. Пока окно открыто, фон затемняется
+    /// и перехватывает клики, чтобы не взаимодействовать с интерфейсом под ним.
+    fn view_about_overlay<'a>(
+        &self,
+        p: Palette,
+        now: Instant,
+        base: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        if !self.about_overlay_visible() {
+            return base;
+        }
+        // Прогресс с ease-in-out: 0 — логотип в сайдбаре, 1 — в центре карточки.
+        let q = if self.about_open {
+            match self.about_anim {
+                Some(anim) if anim.opening => smoothstep(anim.progress(now)),
+                _ => 1.0,
+            }
+        } else if let Some(anim) = self.about_anim {
+            if anim.opening {
+                smoothstep(anim.progress(now))
+            } else {
+                1.0 - smoothstep(anim.progress(now))
+            }
+        } else {
+            0.0
+        };
+        // Карточка начинает проявляться сразу с первым движением логотипа,
+        // чтобы не было ощущения задержки перед появлением окна.
+        let fade = smoothstep((q * 1.25).clamp(0.0, 1.0));
+        let window_size = self.window_size;
+        let win_w = window_size.width.max(320.0);
+        let win_h = window_size.height.max(240.0);
+        let card_w = (win_w - 72.0).clamp(300.0, 460.0);
+        let card_h = (win_h - 48.0).clamp(280.0, 540.0);
+        let card_left = (win_w - card_w) / 2.0;
+        let card_top = (win_h - card_h) / 2.0;
+        let logo_size = 112.0;
+        let final_logo_x = card_left + (card_w - logo_size) / 2.0;
+        let final_logo_y = card_top + 26.0;
+        // Стартовая точка совпадает с логотипом в текущем режиме сайдбара.
+        let (start_size, start_logo_x, start_logo_y) = match self.config.sidebar_mode.as_str() {
+            "compact" => (28.0, 18.0, 12.0),
+            "hidden" => (26.0, (win_w - 26.0) / 2.0, 20.0),
+            _ => (26.0, 20.0, 25.0),
+        };
+        let flying_size = start_size + (logo_size - start_size) * q;
+        let flying_x = start_logo_x + (final_logo_x - start_logo_x) * q;
+        let flying_y = start_logo_y + (final_logo_y - start_logo_y) * q;
+
+        // Подложка лишь слегка затемняет интерфейс (15–20%), чтобы было видно
+        // приложение под окном «О программе».
+        let scrim_alpha = 0.18 * smoothstep(q);
+        let scrim = MouseArea::new(
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: scrim_alpha,
+                    })),
+                    ..Default::default()
+                }),
+        )
+        .on_press(Message::CloseAbout)
+        .interaction(mouse::Interaction::Pointer);
+
+        let text_color = p.text.scale_alpha(fade);
+        let muted_color = p.muted.scale_alpha(fade);
+        let accent_color = p.accent_soft().scale_alpha(fade);
+        let author_tile_style = p.content_border(18.0);
+        let author_tile_border = Border {
+            color: author_tile_style.color.scale_alpha(fade),
+            width: author_tile_style.width,
+            radius: 18.0.into(),
+        };
+        let author_bg = p.elevated().scale_alpha(0.55 * fade);
+
+        let author_tile = |avatar: image::Handle, name: &'static str, link: &'static str| {
+            container(
+                column![
+                    image(avatar)
+                        .width(Length::Fixed(58.0))
+                        .height(Length::Fixed(58.0))
+                        .content_fit(ContentFit::Cover)
+                        .opacity(fade),
+                    text(name).size(14.0).color(text_color),
+                    text(link).size(11.5).color(muted_color),
+                ]
+                .spacing(4)
+                .align_x(Horizontal::Center)
+                .width(Length::Fill),
+            )
+            .padding([12, 10])
+            .width(Length::FillPortion(1))
+            .align_x(Horizontal::Center)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(author_bg)),
+                text_color: Some(text_color),
+                border: author_tile_border,
+                ..Default::default()
+            })
+        };
+
+        // Надпись на кнопке тоже затухает вместе с карточкой, чтобы не
+        // оставаться на экране, когда фон кнопки уже растворился.
+        let close_button = button(
+            container(
+                text("Закрыть")
+                    .size(14.0)
+                    .color(p.on_accent().scale_alpha(fade)),
+            )
+            .width(Length::Fill)
+            .align_x(Horizontal::Center),
+        )
+        .padding([10, 24])
+        .width(Length::Fixed(150.0))
+        .style(move |_, status| {
+            let mut style = primary_button_style(p, status);
+            style.background = style.background.map(|bg| bg.scale_alpha(fade));
+            style.text_color = style.text_color.scale_alpha(fade);
+            style.border.color = style.border.color.scale_alpha(fade);
+            style.shadow.color = style.shadow.color.scale_alpha(fade);
+            style
+        })
+        .on_press(Message::CloseAbout);
+
+        let card_content = column![
+            // Место под логотип: поверх него рисуется летящий значок.
+            container(horizontal_space())
+                .width(Length::Fixed(logo_size))
+                .height(Length::Fixed(logo_size)),
+            text("SiB-MRS").size(30.0).color(text_color),
+            text("Музыкальный плеер").size(15.0).color(accent_color),
+            container(
+                text(
+                    "Лёгкий нативный музыкальный плеер на Rust: локальная библиотека \
+                     и веб-плееры Яндекс Музыки, VK Музыки и Spotify. Темы оформления, \
+                     встроенный браузер, системный трей и Discord Rich Presence."
+                )
+                .size(13.5)
+                .color(muted_color)
+                .width(Length::Fill)
+                .align_x(Horizontal::Center),
+            )
+            .width(Length::Fill)
+            .align_x(Horizontal::Center),
+            text("АВТОРЫ").size(11.0).color(muted_color),
+            row![
+                author_tile(
+                    image::Handle::clone(&self.avatar_stengllozzz),
+                    "Stengllozzz",
+                    "github.com/Stengllozzz",
+                ),
+                author_tile(
+                    image::Handle::clone(&self.avatar_akinozuru),
+                    "Akinozuru",
+                    "github.com/Akinozuru999",
+                ),
+            ]
+            .spacing(10)
+            .width(Length::Fill),
+            close_button,
+        ]
+        .spacing(10)
+        .align_x(Horizontal::Center)
+        .width(Length::Fill);
+
+        let card_border = p.content_border(26.0);
+        let card = container(card_content)
+            .width(Length::Fixed(card_w))
+            .height(Length::Fixed(card_h))
+            .padding(Padding {
+                top: 26.0,
+                right: 28.0,
+                bottom: 18.0,
+                left: 28.0,
+            })
+            .align_x(Horizontal::Center)
+            .style(move |_| container::Style {
+                // Фон самой карточки непрозрачный, чтобы текст и авторы
+                // читались независимо от содержимого под затемнением.
+                background: Some(Background::Color(
+                    opaque(p.elevated()).scale_alpha(fade),
+                )),
+                text_color: Some(text_color),
+                border: Border {
+                    color: card_border.color.scale_alpha(fade),
+                    width: card_border.width.max(1.0),
+                    radius: 26.0.into(),
+                },
+                shadow: Shadow {
+                    color: Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.35 * fade,
+                    },
+                    offset: iced::Vector::new(0.0, 12.0),
+                    blur_radius: 36.0,
+                },
+                ..Default::default()
+            });
+
+        let card_layer = container(MouseArea::new(card).on_press(Message::AboutNoop))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Alignment::Center);
+
+        let flying_logo = container(
+            image(image::Handle::clone(&self.logo_handle))
+                .width(Length::Fixed(flying_size))
+                .height(Length::Fixed(flying_size))
+                .content_fit(ContentFit::Contain),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Horizontal::Left)
+        .align_y(Alignment::Start)
+        .padding(Padding {
+            top: flying_y.max(0.0),
+            right: 0.0,
+            bottom: 0.0,
+            left: flying_x.max(0.0),
+        });
+
+        Stack::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(base)
+            .push(scrim)
+            .push(card_layer)
+            .push(flying_logo)
             .into()
+    }
+
+    /// Показывает поверх интерфейса карточку с подробной информацией о текущем
+    /// треке: плавное появление с лёгким масштабом, закрытие по кнопке, фону и Esc.
+    fn view_track_details_overlay<'a>(
+        &self,
+        p: Palette,
+        now: Instant,
+        base: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        if !self.track_details_overlay_visible() {
+            return base;
+        }
+        let Some(track) = self.status.current_track.as_ref() else {
+            return base;
+        };
+        // Прогресс анимации: 0 — карточка скрыта, 1 — полностью раскрыта.
+        let q = if self.track_details_open {
+            match self.track_details_anim {
+                Some(anim) if anim.opening => smoothstep(anim.progress(now)),
+                _ => 1.0,
+            }
+        } else if let Some(anim) = self.track_details_anim {
+            if anim.opening {
+                smoothstep(anim.progress(now))
+            } else {
+                1.0 - smoothstep(anim.progress(now))
+            }
+        } else {
+            0.0
+        };
+        let fade = smoothstep((q * 1.25).clamp(0.0, 1.0));
+
+        // Адаптивные размеры под текущее окно; внутренний скролл спасает
+        // компактные окна и очень длинные пути/ссылки от обрезания.
+        let window_size = self.window_size;
+        let win_w = window_size.width.max(320.0);
+        let win_h = window_size.height.max(240.0);
+        let base_card_w = (win_w - 48.0).clamp(288.0, 480.0);
+        let base_card_h = (win_h - 48.0).clamp(216.0, 520.0);
+        let card_scale = 0.95 + 0.05 * q;
+        let card_w = base_card_w * card_scale;
+        let card_h = base_card_h * card_scale;
+        let base_cover = (base_card_w * 0.36)
+            .clamp(92.0, 172.0)
+            .min(base_card_h * 0.42);
+        let cover_size = base_cover * (0.92 + 0.08 * q);
+
+        // Затемнение фона: клик по нему закрывает карточку.
+        let scrim_alpha = 0.22 * smoothstep(q);
+        let scrim = MouseArea::new(
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: scrim_alpha,
+                    })),
+                    ..Default::default()
+                }),
+        )
+        .on_press(Message::CloseTrackDetails)
+        .interaction(mouse::Interaction::Pointer);
+
+        let text_color = p.text.scale_alpha(fade);
+        let muted_color = p.muted.scale_alpha(fade);
+        let accent_color = p.accent_soft().scale_alpha(fade);
+        let small = (p.font_size - 3.0).max(9.5);
+        let body = (p.font_size - 1.0).max(11.0);
+
+        let title = track.title.trim();
+        let title = if title.is_empty() {
+            "Без названия".to_string()
+        } else {
+            title.to_string()
+        };
+        let artist = track.artist.trim();
+        let artist = if artist.is_empty() {
+            "Неизвестный исполнитель".to_string()
+        } else {
+            artist.to_string()
+        };
+        let duration = if track.duration_secs > 0 {
+            format_duration(track.duration_secs)
+        } else {
+            "—".to_string()
+        };
+        let format_label = track
+            .path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::trim)
+            .filter(|ext| !ext.is_empty())
+            .map(str::to_ascii_uppercase)
+            .unwrap_or_else(|| "—".to_string());
+        let provider = provider_label(&track.provider).to_string();
+
+        let cover_border = p.content_border(18.0);
+        let cover_content: Element<'a, Message> = if let Some(handle) = &self.cover_handle {
+            image(image::Handle::clone(handle))
+                .width(Length::Fixed(cover_size))
+                .height(Length::Fixed(cover_size))
+                .content_fit(ContentFit::Cover)
+                .opacity(fade)
+                .into()
+        } else {
+            icons::music_icon(
+                p.accent_soft().scale_alpha(fade),
+                (cover_size * 0.36).clamp(28.0, 58.0),
+            )
+        };
+        let cover = container(cover_content)
+            .width(Length::Fixed(cover_size))
+            .height(Length::Fixed(cover_size))
+            .align_x(Horizontal::Center)
+            .align_y(Alignment::Center)
+            .clip(true)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.elevated().scale_alpha(fade))),
+                border: Border {
+                    color: cover_border.color.scale_alpha(fade),
+                    width: cover_border.width,
+                    radius: 18.0.into(),
+                },
+                shadow: Shadow {
+                    color: Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.24 * fade,
+                    },
+                    offset: iced::Vector::new(0.0, 8.0),
+                    blur_radius: 20.0,
+                },
+                ..Default::default()
+            });
+
+        let close_button = button(
+            container(icons::close_icon(p.text.scale_alpha(fade), 16.0))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Horizontal::Center)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fixed(34.0))
+        .height(Length::Fixed(34.0))
+        .padding(0)
+        .style(move |_, status| {
+            let mut style = icon_button_style(p, status, false);
+            style.background = style.background.map(|bg| bg.scale_alpha(fade));
+            style.text_color = style.text_color.scale_alpha(fade);
+            style.border.color = style.border.color.scale_alpha(fade);
+            style.shadow.color = style.shadow.color.scale_alpha(fade);
+            style
+        })
+        .on_press(Message::CloseTrackDetails);
+
+        let header = row![
+            text("О ТРЕКЕ").size((small - 0.5).max(9.5)).color(muted_color),
+            horizontal_space(),
+            close_button,
+        ]
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+        let info_row = |label: &'static str, value: String| -> Element<'a, Message> {
+            row![
+                text(label).size(small).color(muted_color),
+                horizontal_space(),
+                text(value).size(body).color(text_color),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .into()
+        };
+        let info_border = p.content_border(14.0);
+        let info_block = container(
+            column![
+                info_row("Длительность", duration),
+                info_row("Формат", format_label),
+                info_row("Источник", provider),
+            ]
+            .spacing(8)
+            .width(Length::Fill),
+        )
+        .padding(Padding {
+            top: 12.0,
+            right: 14.0,
+            bottom: 12.0,
+            left: 14.0,
+        })
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(p.elevated().scale_alpha(0.55 * fade))),
+            border: Border {
+                color: info_border.color.scale_alpha(fade),
+                width: info_border.width,
+                radius: 14.0.into(),
+            },
+            ..Default::default()
+        });
+
+        let location = if !track.path.as_os_str().is_empty() {
+            Some(("Путь к файлу", track.path.display().to_string()))
+        } else {
+            track
+                .url
+                .as_deref()
+                .map(str::trim)
+                .filter(|url| !url.is_empty())
+                .map(|url| ("Ссылка", url.to_string()))
+        };
+
+        let mut children: Vec<Element<'a, Message>> = vec![
+            header.into(),
+            container(cover)
+                .width(Length::Fill)
+                .align_x(Horizontal::Center)
+                .into(),
+            column![
+                text(title)
+                    .size((p.font_size + 7.0).max(19.0))
+                    .color(text_color)
+                    .width(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .wrapping(Wrapping::WordOrGlyph),
+                text(artist)
+                    .size((p.font_size + 0.5).max(13.0))
+                    .color(accent_color)
+                    .width(Length::Fill)
+                    .align_x(Horizontal::Center)
+                    .wrapping(Wrapping::WordOrGlyph),
+            ]
+            .spacing(4)
+            .width(Length::Fill)
+            .into(),
+            info_block.into(),
+        ];
+        if let Some((label, value)) = location {
+            let location_border = p.content_border(14.0);
+            let location_block = container(
+                column![
+                    text(label).size(small).color(muted_color),
+                    text(value)
+                        .size(body)
+                        .color(text_color)
+                        .width(Length::Fill)
+                        .wrapping(Wrapping::WordOrGlyph),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+            )
+            .padding(Padding {
+                top: 10.0,
+                right: 12.0,
+                bottom: 10.0,
+                left: 12.0,
+            })
+            .width(Length::Fill)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(p.elevated().scale_alpha(0.55 * fade))),
+                border: Border {
+                    color: location_border.color.scale_alpha(fade),
+                    width: location_border.width,
+                    radius: 14.0.into(),
+                },
+                ..Default::default()
+            });
+            children.push(location_block.into());
+        }
+
+        let card_content = column(children)
+            .spacing(10)
+            .align_x(Horizontal::Center)
+            .width(Length::Fill);
+        let card_border = p.content_border(24.0);
+        let card = container(
+            scrollable(card_content)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fixed(card_w))
+        .height(Length::Fixed(card_h))
+        .padding(Padding {
+            top: 18.0,
+            right: 22.0,
+            bottom: 18.0,
+            left: 22.0,
+        })
+        .style(move |_| container::Style {
+            // В режиме «Стекло» сохраняем прозрачность палитры,
+            // в обычной теме карточка остаётся непрозрачной.
+            background: Some(Background::Color(p.elevated().scale_alpha(fade))),
+            text_color: Some(text_color),
+            border: Border {
+                color: card_border.color.scale_alpha(fade),
+                width: card_border.width.max(1.0),
+                radius: 24.0.into(),
+            },
+            shadow: Shadow {
+                color: Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.38 * fade,
+                },
+                offset: iced::Vector::new(0.0, 12.0),
+                blur_radius: 38.0,
+            },
+            ..Default::default()
+        });
+
+        let card_layer = container(MouseArea::new(card).on_press(Message::TrackDetailsNoop))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Alignment::Center);
+
+        Stack::new()
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .push(base)
+            .push(scrim)
+            .push(card_layer)
+            .into()
+    }
+
+    /// Текущее положение бегунка тумблера с учётом анимации отскока.
+    fn switch_value(&self, key: SwitchKey, target: bool, now: Instant) -> f32 {
+        if let Some(anim) = self.switch_anims.get(&key) {
+            let raw = anim.progress(now);
+            if raw < 1.0 {
+                // ease_out_back даёт лёгкий перелёт за край и мягкий возврат —
+                // это и есть «отскок» бегунка тумблера.
+                return anim.from + (anim.to - anim.from) * ease_out_back(raw);
+            }
+        }
+        if target { 1.0 } else { 0.0 }
+    }
+
+    /// Запускает анимацию переключения тумблера от текущего положения к новому.
+    fn start_switch_anim(&mut self, key: SwitchKey, current: bool, next: bool) {
+        let now = Instant::now();
+        let from = self.switch_value(key, current, now);
+        let to = if next { 1.0 } else { 0.0 };
+        if (from - to).abs() < 0.002 {
+            return;
+        }
+        self.switch_anims.insert(
+            key,
+            SwitchAnim {
+                from,
+                to,
+                started_at: now,
+            },
+        );
+    }
+
+    /// Текущий угол поворота шестерёнки с учётом анимации с отскоком.
+    fn settings_spin_angle(&self, now: Instant) -> f32 {
+        if let Some(anim) = self.settings_spin {
+            let raw = anim.progress(now);
+            if raw < 1.0 {
+                return anim.from + (anim.to - anim.from) * ease_out_back(raw);
+            }
+        }
+        if self.show_settings {
+            SETTINGS_SPIN_ANGLE
+        } else {
+            0.0
+        }
+    }
+
+    /// Запускает поворот шестерёнки от текущего визуального угла к новому.
+    fn start_settings_spin(&mut self, to: f32) {
+        let now = Instant::now();
+        let from = self.settings_spin_angle(now);
+        if (from - to).abs() < 0.002 {
+            return;
+        }
+        self.settings_spin = Some(SettingsSpinAnim {
+            from,
+            to,
+            started_at: now,
+        });
+    }
+
+    /// Текущая степень раскрытия перемотки: 0.0 в компактном виде, 1.0 раскрыта.
+    fn seek_expand_value(&self, now: Instant) -> f32 {
+        match self.seek_expand {
+            Some(anim) => anim.value(now).clamp(0.0, 1.0),
+            None => {
+                if self.seek_hovered || self.seek_dragging {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+
+    /// Запускает плавный переход перемотки между компактным и раскрытым видом.
+    fn start_seek_expand_anim(&mut self, from: f32, expanded: bool, now: Instant) {
+        let to = if expanded { 1.0 } else { 0.0 };
+        if (from - to).abs() < 0.001 {
+            self.seek_expand = None;
+            return;
+        }
+        self.seek_expand = Some(SeekExpandAnim {
+            from,
+            to,
+            started_at: now,
+        });
+    }
+
+    /// Сбрасывает состояние перемотки при скрытии нижней панели плеера.
+    fn reset_seek_expand(&mut self) {
+        self.seek_hovered = false;
+        self.seek_dragging = false;
+        self.seek_expand = None;
+    }
+
+    /// Должна ли панель управления музыкой быть видна в текущем состоянии.
+    fn player_should_show(&self) -> bool {
+        !self.show_settings && !self.source.is_web()
+    }
+
+    /// Текущая видимость панели управления музыкой с учётом анимации.
+    fn player_visibility_value(&self, now: Instant) -> f32 {
+        match self.player_anim {
+            Some(anim) => anim.value(now).clamp(0.0, 1.0),
+            None => {
+                if self.player_should_show() {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+
+    /// Запускает плавное появление или скрытие панели управления музыкой.
+    fn start_player_anim(&mut self, from: f32, visible: bool, now: Instant) {
+        let from = from.clamp(0.0, 1.0);
+        let to = if visible { 1.0 } else { 0.0 };
+        if (from - to).abs() < 0.001 {
+            self.player_anim = None;
+            return;
+        }
+        self.player_anim = Some(PlayerVisibilityAnim {
+            from,
+            to,
+            started_at: now,
+        });
+    }
+
+    /// Есть ли активная анимация плавного скролла хотя бы в одной области.
+    fn has_active_scroll(&self) -> bool {
+        self.scroll_library.active
+            || self.scroll_settings.active
+            || self.scroll_playlists.active
+    }
+
+    /// Возвращает изменяемое состояние плавного скролла указанной области.
+    fn scroll_state_mut(&mut self, area: SmoothScrollArea) -> &mut SmoothScrollState {
+        match area {
+            SmoothScrollArea::Library => &mut self.scroll_library,
+            SmoothScrollArea::Settings => &mut self.scroll_settings,
+            SmoothScrollArea::Playlists => &mut self.scroll_playlists,
+        }
+    }
+
+    /// Возвращает параметры анимации переключения источников, если она идёт
+    /// и обе кнопки присутствуют в текущем списке включённых источников.
+    fn source_switch_visual(
+        &self,
+        enabled: &[SourceKind],
+        now: Instant,
+    ) -> Option<SourceSwitchVisual> {
+        if self.config.sidebar_mode == "hidden" {
+            return None;
+        }
+        let anim = self.source_switch_anim?;
+        let from_idx = enabled.iter().position(|&item| item == anim.from)?;
+        let to_idx = enabled.iter().position(|&item| item == anim.to)?;
+        let raw = anim.progress(now);
+        Some(SourceSwitchVisual {
+            from_idx,
+            to_idx,
+            raw,
+            eased: magnetic_ease(raw),
+        })
     }
 
     fn view_sidebar(&self, p: Palette) -> Element<'_, Message> {
         let fs = p.font_size;
-        let source_items: Vec<Element<'_, Message>> = SourceKind::ALL
+        let enabled: Vec<SourceKind> = SourceKind::ALL
             .iter()
+            .copied()
             .filter(|source| self.config.source_enabled(source.key()))
-            .map(|&source| source_item(p, source, self.source == source))
             .collect();
+        let switch = self.source_switch_visual(&enabled, Instant::now());
+        let source_items: Vec<Element<'_, Message>> = enabled
+            .iter()
+            .enumerate()
+            .map(|(idx, &source)| {
+                let highlight = match switch {
+                    Some(visual) => visual.highlight(idx),
+                    None if self.source == source => 1.0,
+                    None => 0.0,
+                };
+                source_item(
+                    p,
+                    source,
+                    self.source == source,
+                    highlight,
+                    switch.is_some(),
+                )
+            })
+            .collect();
+        let source_column = column(source_items).spacing(6).width(Length::Fill);
+        let source_column: Element<'_, Message> = match switch {
+            Some(visual) => Element::new(SourceSwitchLayer {
+                content: source_column.into(),
+                palette: p,
+                compact: false,
+                from_idx: visual.from_idx,
+                to_idx: visual.to_idx,
+                raw: visual.raw,
+                eased: visual.eased,
+            }),
+            None => source_column.into(),
+        };
 
-        let logo = image(image::Handle::clone(&self.logo_handle))
-            .width(Length::Fixed(26.0))
-            .height(Length::Fixed(26.0))
-            .content_fit(ContentFit::Contain);
+        let logo: Element<'_, Message> = if self.about_overlay_visible() {
+            // Пока открыто окно «О программе», значок в сайдбаре скрыт:
+            // в этот момент он летит в центр отдельным слоем.
+            container(horizontal_space())
+                .width(Length::Fixed(26.0))
+                .height(Length::Fixed(36.0))
+                .into()
+        } else {
+            let logo = image(image::Handle::clone(&self.logo_handle))
+                .width(Length::Fixed(26.0))
+                .height(Length::Fixed(26.0))
+                .content_fit(ContentFit::Contain);
+            // Клик по логотипу открывает встроенное окно «О программе».
+            button(
+                container(logo)
+                    .width(Length::Fixed(26.0))
+                    .height(Length::Fixed(36.0))
+                    .align_x(Horizontal::Center)
+                    .align_y(Alignment::Center),
+            )
+            .padding(0)
+            .style(move |_, _| button::Style {
+                background: None,
+                text_color: p.text,
+                border: Border::default(),
+                shadow: Shadow::default(),
+            })
+            .on_press(Message::OpenAbout)
+            .into()
+        };
 
         let header = row![
             logo,
             text("SiB-MRS").size(fs + 9.0).color(p.text),
             horizontal_space(),
-            settings_button(p, self.show_settings),
-            reload_button(p),
+            settings_button(p, self.show_settings, self.settings_spin_angle(Instant::now())),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
@@ -2168,15 +4302,16 @@ impl App {
         let mut sidebar = column![
             header,
             text("ИСТОЧНИКИ").size(p.small()).color(p.muted),
-            column(source_items).spacing(6).width(Length::Fill),
+            source_column,
         ]
         .spacing(10)
         .padding(20)
         .width(Length::Fill)
         .height(Length::Fill);
         // У онлайн-сервисов плейлисты находятся внутри веб-плеера, поэтому
-        // заголовок и блок «ПЛЕЙЛИСТЫ» показываем только для локальной музыки.
-        if self.source == SourceKind::Local {
+        // заголовок и блок «ПЛЕЙЛИСТЫ» показываем только для локальной музыки
+        // и только вне раздела настроек.
+        if self.source == SourceKind::Local && !self.show_settings {
             sidebar = sidebar
                 .push(text("ПЛЕЙЛИСТЫ").size(p.small()).color(p.muted))
                 .push(self.view_playlists_block(p));
@@ -2193,25 +4328,84 @@ impl App {
     }
 
     /// Узкая боковая панель «Только иконки» шириной 64 px: логотип, иконки
-    /// включённых источников и нижние кнопки «Обновить» и «Настройки».
+    /// включённых источников и нижняя кнопка «Настройки».
     fn view_sidebar_compact(&self, p: Palette) -> Element<'_, Message> {
-        let logo = image(image::Handle::clone(&self.logo_handle))
-            .width(Length::Fixed(28.0))
-            .height(Length::Fixed(28.0))
-            .content_fit(ContentFit::Contain);
+        let logo: Element<'_, Message> = if self.about_overlay_visible() {
+            // В компактной панели значок тоже скрыт, пока окно «О программе»
+            // открыто: его заменяет летящий логотип.
+            container(horizontal_space())
+                .width(Length::Fixed(36.0))
+                .height(Length::Fixed(28.0))
+                .into()
+        } else {
+            let logo = image(image::Handle::clone(&self.logo_handle))
+                .width(Length::Fixed(28.0))
+                .height(Length::Fixed(28.0))
+                .content_fit(ContentFit::Contain);
+            // В компактной панели логотип тоже открывает окно «О программе».
+            button(
+                container(logo)
+                    .width(Length::Fixed(36.0))
+                    .height(Length::Fixed(28.0))
+                    .align_x(Horizontal::Center)
+                    .align_y(Alignment::Center),
+            )
+            .padding(0)
+            .style(move |_, _| button::Style {
+                background: None,
+                text_color: p.text,
+                border: Border::default(),
+                shadow: Shadow::default(),
+            })
+            .on_press(Message::OpenAbout)
+            .into()
+        };
 
-        let source_items: Vec<Element<'_, Message>> = SourceKind::ALL
+        let enabled: Vec<SourceKind> = SourceKind::ALL
             .iter()
+            .copied()
             .filter(|source| self.config.source_enabled(source.key()))
-            .map(|&source| compact_source_button(p, source, self.source == source))
             .collect();
+        let switch = self.source_switch_visual(&enabled, Instant::now());
+        let source_items: Vec<Element<'_, Message>> = enabled
+            .iter()
+            .enumerate()
+            .map(|(idx, &source)| {
+                let highlight = match switch {
+                    Some(visual) => visual.highlight(idx),
+                    None if self.source == source => 1.0,
+                    None => 0.0,
+                };
+                compact_source_button(
+                    p,
+                    source,
+                    self.source == source,
+                    highlight,
+                    switch.is_some(),
+                )
+            })
+            .collect();
+        let source_column = column(source_items)
+            .spacing(8)
+            .align_x(Horizontal::Center);
+        let source_column: Element<'_, Message> = match switch {
+            Some(visual) => Element::new(SourceSwitchLayer {
+                content: source_column.into(),
+                palette: p,
+                compact: true,
+                from_idx: visual.from_idx,
+                to_idx: visual.to_idx,
+                raw: visual.raw,
+                eased: visual.eased,
+            }),
+            None => source_column.into(),
+        };
 
         let sidebar = column![
             logo,
-            column(source_items).spacing(8).align_x(Horizontal::Center),
+            source_column,
             vertical_space(),
-            reload_button(p),
-            settings_button(p, self.show_settings),
+            settings_button(p, self.show_settings, self.settings_spin_angle(Instant::now())),
         ]
         .spacing(10)
         .padding([12, 8])
@@ -2278,27 +4472,32 @@ impl App {
             })
             .collect();
 
-        container(
-            scrollable(
-                column(rows)
-                    .spacing(4)
-                    .width(Length::Fill)
-                    .padding(iced::Padding {
-                        top: 0.0,
-                        right: 14.0,
-                        bottom: 0.0,
-                        left: 0.0,
-                    }),
-            )
-            .direction(scrollable::Direction::Vertical(
-                scrollable::Scrollbar::new()
-                    .width(4.0)
-                    .scroller_width(4.0)
-                    .margin(2.0),
-            ))
-            .height(Length::Fixed(180.0))
-            .width(Length::Fill),
+        let playlists_scroll = scrollable(
+            column(rows)
+                .spacing(4)
+                .width(Length::Fill)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: 14.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                }),
         )
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(4.0)
+                .scroller_width(4.0)
+                .margin(2.0),
+        ))
+        .id(self.scroll_playlists.id.clone())
+        .on_scroll(scroll_viewport_message(SmoothScrollArea::Playlists))
+        .height(Length::Fixed(180.0))
+        .width(Length::Fill);
+
+        container(WheelCapture::new(
+            playlists_scroll.into(),
+            SmoothScrollArea::Playlists,
+        ))
         .width(Length::Fill)
         .padding(6)
         .style(move |_| panel_style(p))
@@ -2380,14 +4579,24 @@ impl App {
             .align_y(Alignment::Center)
             .width(Length::Fill);
             if self.config.sidebar_mode == "hidden" {
-                // При скрытом сайдбаре оставляем доступ к настройкам и перезагрузке конфигурации.
-                toolbar_row = toolbar_row.push(settings_button(p, false)).push(reload_button(p));
+                // При скрытом сайдбаре оставляем доступ к настройкам.
+                toolbar_row = toolbar_row.push(settings_button(
+                    p,
+                    self.show_settings,
+                    self.settings_spin_angle(Instant::now()),
+                ));
             }
 
-            // Верхняя панель навигации в тёмном iOS-стиле.
+            // Верхняя панель навигации в тёмном iOS-стиле; справа оставляем
+            // место под плавающие кнопки окна.
             container(toolbar_row)
                 .width(Length::Fill)
-                .padding([10, 12])
+                .padding(Padding {
+                    top: 10.0,
+                    right: 12.0 + window_controls_metrics(p).3,
+                    bottom: 10.0,
+                    left: 12.0,
+                })
                 .style(move |_| browser_toolbar_style(p))
                 .into()
         };
@@ -2429,9 +4638,22 @@ impl App {
         ]
         .spacing(2)
         .width(Length::Fill);
-        let mut heading_row = row![heading].width(Length::Fill).align_y(Alignment::Center);
+        let controls_inset = window_controls_metrics(p).3;
+        let mut heading_row = row![heading]
+            .width(Length::Fill)
+            .align_y(Alignment::Center)
+            .padding(Padding {
+                top: 0.0,
+                right: controls_inset,
+                bottom: 0.0,
+                left: 0.0,
+            });
         if self.config.sidebar_mode == "hidden" {
-            heading_row = heading_row.push(settings_button(p, false)).push(reload_button(p));
+            heading_row = heading_row.push(settings_button(
+                p,
+                self.show_settings,
+                self.settings_spin_angle(Instant::now()),
+            ));
         }
 
         let search_input = text_input("Поиск по названию или исполнителю…", &self.search_query)
@@ -2530,10 +4752,12 @@ impl App {
                     .into()
                 })
                 .collect();
-            scrollable(column(rows).spacing(4).width(Length::Fill))
+            let library_scroll = scrollable(column(rows).spacing(4).width(Length::Fill))
+                .id(self.scroll_library.id.clone())
+                .on_scroll(scroll_viewport_message(SmoothScrollArea::Library))
                 .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
+                .height(Length::Fill);
+            WheelCapture::new(library_scroll.into(), SmoothScrollArea::Library).into()
         };
 
         let mut content = column![heading_row];
@@ -2587,6 +4811,19 @@ impl App {
         .style(move |_, status| primary_button_style(p, status))
         .on_press_maybe((!self.is_scanning).then_some(Message::ChooseFolder));
 
+        // Кнопки обновления и отмены сканирования находятся рядом с выбором папки.
+        let mut actions = row![button, reload_button(p)]
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if self.is_scanning {
+            actions = actions.push(round_icon_button(
+                p,
+                icons::close_icon(p.text, 18.0),
+                Message::CancelLocalScan,
+                false,
+            ));
+        }
+
         container(
             row![
                 icons::folder_icon(p.text, 22.0),
@@ -2597,7 +4834,7 @@ impl App {
                 ]
                 .spacing(2)
                 .width(Length::Fill),
-                button,
+                actions,
             ]
             .spacing(12)
             .align_y(Alignment::Center)
@@ -2611,14 +4848,25 @@ impl App {
 
     fn view_settings(&self, p: Palette) -> Element<'_, Message> {
         let fs = p.font_size;
-        let header = column![
-            text("Настройки").size(fs + 8.0).color(p.text),
-            text("Оформление, аккаунты и расположение элементов плеера")
-                .size(fs - 2.0)
-                .color(p.muted),
-        ]
-        .spacing(2)
-        .width(Length::Fill);
+        // Единая точка отсчёта для анимаций всех тумблеров на этот кадр.
+        let now = Instant::now();
+        let header = container(
+            column![
+                text("Настройки").size(fs + 8.0).color(p.text),
+                text("Оформление, аккаунты и расположение элементов плеера")
+                    .size(fs - 2.0)
+                    .color(p.muted),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .padding(Padding {
+            top: 0.0,
+            right: window_controls_metrics(p).3,
+            bottom: 0.0,
+            left: 0.0,
+        });
 
         let mut theme_rows: Vec<Element<'_, Message>> = Vec::new();
         for (name, theme) in &self.themes {
@@ -2961,6 +5209,40 @@ impl App {
         .spacing(6)
         .width(Length::Fill);
 
+        // Сегментированный переключатель формы кнопок и значков.
+        let button_shape = self.config.button_shape.as_str();
+        let shape_segment = row![
+            segmented_option(
+                p,
+                "Капля",
+                button_shape == "drop",
+                Message::SelectButtonShape("drop".into())
+            ),
+            segmented_option(
+                p,
+                "Скруглённый",
+                button_shape == "rounded",
+                Message::SelectButtonShape("rounded".into())
+            ),
+            segmented_option(
+                p,
+                "Круглый",
+                button_shape == "round",
+                Message::SelectButtonShape("round".into())
+            ),
+        ]
+        .spacing(10)
+        .width(Length::Fill);
+        let shape_block = column![
+            text("Вид значков").size(fs).color(p.text),
+            text("Форма кнопок и значков: капля, скруглённая или круглая")
+                .size(fs - 2.0)
+                .color(p.muted),
+            shape_segment,
+        ]
+        .spacing(6)
+        .width(Length::Fill);
+
         // Переключатель эффекта окна: обычный фон или встроенное «Стекло» с градиентом.
         let glass_enabled = self.config.window_effect == WINDOW_EFFECT_GLASS;
         let window_effect_segment = row![
@@ -2981,7 +5263,7 @@ impl App {
         .width(Length::Fill);
         let window_effect_block = column![
             text("Эффект окна").size(fs).color(p.text),
-            text("Градиент рисует плавный фон темы с мягким свечением акцента")
+            text("Градиент плавно меняет цвета при смене темы или акцента")
                 .size(fs - 2.0)
                 .color(p.muted),
             window_effect_segment,
@@ -3028,27 +5310,14 @@ impl App {
         .width(Length::Fill);
 
         let minimize_enabled = self.config.minimize_to_tray;
-        let minimize_knob = container(horizontal_space())
-            .width(Length::Fixed(24.0))
-            .height(Length::Fixed(24.0))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(Color::WHITE)),
-                border: Border { radius: 12.0.into(), ..Default::default() },
-                ..Default::default()
-            });
-        let minimize_switch = button(
-            container(minimize_knob)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .padding(3)
-                .align_x(if minimize_enabled { Horizontal::Right } else { Horizontal::Left })
-                .align_y(Alignment::Center),
-        )
-        .width(Length::Fixed(52.0))
-        .height(Length::Fixed(30.0))
-        .padding(0)
-        .style(move |_, status| switch_style(p, status, minimize_enabled))
-        .on_press(Message::ToggleMinimizeToTray);
+        let minimize_value =
+            self.switch_value(SwitchKey::MinimizeToTray, minimize_enabled, now);
+        let minimize_switch = settings_switch(
+            p,
+            minimize_enabled,
+            minimize_value,
+            Message::ToggleMinimizeToTray,
+        );
         let minimize_row = row![
             column![
                 text("Сворачивать в системный трей при закрытии").size(fs).color(p.text),
@@ -3063,27 +5332,13 @@ impl App {
         .width(Length::Fill);
 
         let discord_enabled = self.config.discord_rpc;
-        let discord_knob = container(horizontal_space())
-            .width(Length::Fixed(24.0))
-            .height(Length::Fixed(24.0))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(Color::WHITE)),
-                border: Border { radius: 12.0.into(), ..Default::default() },
-                ..Default::default()
-            });
-        let discord_switch = button(
-            container(discord_knob)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .padding(3)
-                .align_x(if discord_enabled { Horizontal::Right } else { Horizontal::Left })
-                .align_y(Alignment::Center),
-        )
-        .width(Length::Fixed(52.0))
-        .height(Length::Fixed(30.0))
-        .padding(0)
-        .style(move |_, status| switch_style(p, status, discord_enabled))
-        .on_press(Message::ToggleDiscordRpc);
+        let discord_value = self.switch_value(SwitchKey::DiscordRpc, discord_enabled, now);
+        let discord_switch = settings_switch(
+            p,
+            discord_enabled,
+            discord_value,
+            Message::ToggleDiscordRpc,
+        );
         let discord_row = row![
             column![
                 text("Показывать статус в Discord (Rich Presence)").size(fs).color(p.text),
@@ -3114,78 +5369,39 @@ impl App {
             .push(position_buttons)
             .push(sidebar_block)
             .push(density_block)
+            .push(shape_block)
             .push(window_effect_block)
             .push(opacity_block)
             .push(minimize_row)
             .push(discord_row);
         let appearance_section = settings_section(p, "ОФОРМЛЕНИЕ И ИНТЕРФЕЙС", appearance.into());
 
-        let audio_cache_enabled = self.config.audio_cache_enabled;
-        let cache_knob = container(horizontal_space())
-            .width(Length::Fixed(24.0))
-            .height(Length::Fixed(24.0))
-            .style(move |_| container::Style {
-                background: Some(Background::Color(Color::WHITE)),
-                border: Border { radius: 12.0.into(), ..Default::default() },
-                ..Default::default()
-            });
-        let cache_switch = button(
-            container(cache_knob)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .padding(3)
-                .align_x(if audio_cache_enabled { Horizontal::Right } else { Horizontal::Left })
-                .align_y(Alignment::Center),
-        )
-        .width(Length::Fixed(52.0))
-        .height(Length::Fixed(30.0))
-        .padding(0)
-        .style(move |_, status| switch_style(p, status, audio_cache_enabled))
-        .on_press(Message::ToggleAudioCache);
-        let cache_row = row![
-            column![
-                text("Кэшировать прослушанные треки на диск").size(fs).color(p.text),
-                text(format!(
-                    "Лимит {} МБ · старые файлы удаляются автоматически",
-                    self.config.audio_cache_limit_mb
-                ))
-                .size(fs - 2.0)
-                .color(p.muted),
-            ]
-            .spacing(2)
-            .width(Length::Fill),
-            cache_switch,
-        ]
-        .spacing(16)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
-
         let cache_size_text = text(format!(
-            "Занято в кэше: {:.1} МБ",
+            "Занято в кэше обложек: {:.1} МБ",
             self.cache_size_bytes as f64 / 1_048_576.0
         ))
         .size(fs - 1.0)
         .color(p.muted);
         let clear_cache_button = button(
-            text("Очистить кэш")
+            text("Очистить кэш обложек")
                 .size(fs - 1.0)
                 .color(p.text)
                 .align_x(Horizontal::Center),
         )
         .padding([9, 16])
         .style(move |_, status| secondary_button_style(p, status))
-        .on_press(Message::ClearAudioCache);
-        let cache_content = column![
-            cache_row,
-            row![cache_size_text, horizontal_space(), clear_cache_button]
-                .spacing(12)
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
-        ]
-        .spacing(12)
-        .width(Length::Fill);
-        let cache_section = settings_section(p, "КЭШ И ПАМЯТЬ", cache_content.into());
+        .on_press(Message::ClearCoverCache);
+        let cache_content = row![cache_size_text, horizontal_space(), clear_cache_button]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+        let cache_section = settings_section(p, "КЭШ ОБЛОЖЕК", cache_content.into());
 
+        let adguard_value = self.switch_value(
+            SwitchKey::Adguard,
+            self.config.enable_adguard,
+            now,
+        );
         let adguard_row = row![
             column![
                 text("AdGuard (блокировка рекламы в веб-плеерах)").size(fs).color(p.text),
@@ -3195,12 +5411,22 @@ impl App {
             ]
             .spacing(2)
             .width(Length::Fill),
-            settings_switch(p, self.config.enable_adguard, Message::ToggleAdguard),
+            settings_switch(
+                p,
+                self.config.enable_adguard,
+                adguard_value,
+                Message::ToggleAdguard,
+            ),
         ]
         .spacing(16)
         .align_y(Alignment::Center)
         .width(Length::Fill);
 
+        let vkstyles_value = self.switch_value(
+            SwitchKey::VkStyles,
+            self.config.enable_vkstyles,
+            now,
+        );
         let vkstyles_row = row![
             column![
                 text("VK Styles (темы и оформление для VK Музыки)").size(fs).color(p.text),
@@ -3210,7 +5436,12 @@ impl App {
             ]
             .spacing(2)
             .width(Length::Fill),
-            settings_switch(p, self.config.enable_vkstyles, Message::ToggleVkStyles),
+            settings_switch(
+                p,
+                self.config.enable_vkstyles,
+                vkstyles_value,
+                Message::ToggleVkStyles,
+            ),
         ]
         .spacing(16)
         .align_y(Alignment::Center)
@@ -3242,10 +5473,17 @@ impl App {
             } else {
                 "Скрыт в боковой панели"
             };
+            let switch_value =
+                self.switch_value(SwitchKey::Source(source.key()), enabled, now);
             let switch: Element<'_, Message> = if last_enabled {
-                settings_switch_maybe(p, true, None)
+                settings_switch_maybe(p, true, 1.0, None)
             } else {
-                settings_switch(p, enabled, Message::ToggleSource(source))
+                settings_switch(
+                    p,
+                    enabled,
+                    switch_value,
+                    Message::ToggleSource(source),
+                )
             };
             source_rows.push(
                 row![
@@ -3308,16 +5546,21 @@ impl App {
             .width(Length::Fill)
             .max_width(760.0);
 
-        container(
-            scrollable(
-                container(body)
-                    .width(Length::Fill)
-                    .align_x(Horizontal::Center)
-                    .padding([24, 32]),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill),
+        let settings_scroll = scrollable(
+            container(body)
+                .width(Length::Fill)
+                .align_x(Horizontal::Center)
+                .padding([24, 32]),
         )
+        .id(self.scroll_settings.id.clone())
+        .on_scroll(scroll_viewport_message(SmoothScrollArea::Settings))
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        container(WheelCapture::new(
+            settings_scroll.into(),
+            SmoothScrollArea::Settings,
+        ))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| library_style(p))
@@ -3325,57 +5568,115 @@ impl App {
     }
 
     fn view_player(&self, p: Palette) -> Element<'_, Message> {
+        let now = Instant::now();
         let fs = p.font_size;
+        let density = p.density;
         let current = self.status.current_track.as_ref();
         let has_current = current.is_some();
         let has_tracks = !self.tracks.is_empty();
         let title = current.map(|t| t.title.clone()).unwrap_or_else(|| "Ничего не играет".into());
         let subtitle = current.map(|t| t.artist.clone()).unwrap_or_else(|| "Выберите трек из библиотеки".into());
 
+        let capsule_height = (66.0 * density).clamp(60.0, 78.0);
+        let artwork_size = (44.0 * density).clamp(38.0, 52.0);
+        let artwork_radius = (10.0 * density).clamp(8.0, 12.0);
         let artwork = if let Some(handle) = &self.cover_handle {
             container(
                 image(image::Handle::clone(handle))
-                    .width(Length::Fixed(44.0))
-                    .height(Length::Fixed(44.0))
+                    .width(Length::Fixed(artwork_size))
+                    .height(Length::Fixed(artwork_size))
                     .content_fit(ContentFit::Cover),
             )
-            .width(Length::Fixed(44.0))
-            .height(Length::Fixed(44.0))
+            .width(Length::Fixed(artwork_size))
+            .height(Length::Fixed(artwork_size))
             .clip(true)
             .style(move |_| container::Style {
                 background: Some(Background::Color(p.elevated())),
-                border: Border { radius: 8.0.into(), ..Default::default() },
+                border: Border { radius: artwork_radius.into(), ..Default::default() },
                 ..Default::default()
             })
         } else {
             container(icons::music_icon(
                 if has_current { p.accent_soft() } else { p.muted },
-                20.0,
+                (artwork_size * 0.46).max(16.0),
             ))
-            .width(Length::Fixed(44.0))
-            .height(Length::Fixed(44.0))
+            .width(Length::Fixed(artwork_size))
+            .height(Length::Fixed(artwork_size))
             .align_x(Horizontal::Center)
             .align_y(Alignment::Center)
             .style(move |_| container::Style {
                 background: Some(Background::Color(p.elevated())),
-                border: Border { radius: 8.0.into(), ..Default::default() },
+                border: Border { radius: artwork_radius.into(), ..Default::default() },
                 ..Default::default()
             })
         };
 
-        let track_info = row![
-            artwork,
-            column![
-                text("СЕЙЧАС ИГРАЕТ").size((fs - 4.0).max(9.0)).color(p.accent),
-                text(title).size(fs + 3.0).color(if has_current { p.text } else { p.muted }),
-                text(subtitle).size(fs - 1.0).color(p.muted),
+        // Обложка в нижней панели — кнопка открытия подробностей трека:
+        // по hover появляется мягкая подсветка, клик открывает карточку.
+        let artwork_button_size = artwork_size + 4.0;
+        let artwork_button = button(
+            container(artwork)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Horizontal::Center)
+                .align_y(Alignment::Center),
+        )
+        .width(Length::Fixed(artwork_button_size))
+        .height(Length::Fixed(artwork_button_size))
+        .padding(2)
+        .style(move |_, status| {
+            let (background, border_color) = match status {
+                button::Status::Hovered => {
+                    (p.hover().scale_alpha(0.55), p.accent_soft().scale_alpha(0.55))
+                }
+                button::Status::Pressed => {
+                    (p.border.scale_alpha(0.85), p.accent_soft().scale_alpha(0.85))
+                }
+                _ => (Color::TRANSPARENT, Color::TRANSPARENT),
+            };
+            button::Style {
+                background: Some(Background::Color(background)),
+                text_color: p.text,
+                border: Border {
+                    color: border_color,
+                    width: 1.0,
+                    radius: artwork_radius.into(),
+                },
+                shadow: Shadow::default(),
+            }
+        })
+        .on_press_maybe(has_current.then_some(Message::OpenTrackDetails));
+
+        // Левая капсула: обложка, статус и информация о текущем треке.
+        let left_capsule = container(
+            row![
+                artwork_button,
+                column![
+                    text("СЕЙЧАС ИГРАЕТ")
+                        .size((fs - 4.0).max(9.0))
+                        .color(p.accent)
+                        .wrapping(Wrapping::None),
+                    text(title)
+                        .size(fs + 1.0)
+                        .color(if has_current { p.text } else { p.muted })
+                        .wrapping(Wrapping::None),
+                    text(subtitle)
+                        .size((fs - 1.0).max(9.0))
+                        .color(p.muted)
+                        .wrapping(Wrapping::None),
+                ]
+                .spacing((1.0 * density).max(1.0))
+                .width(Length::Fill),
             ]
-            .spacing(3)
-            .width(Length::Fill),
-        ]
-        .spacing(12)
+            .spacing((10.0 * density).clamp(8.0, 14.0))
+            .align_y(Alignment::Center),
+        )
+        .width(Length::FillPortion(5))
+        .height(Length::Fixed(capsule_height))
+        .padding(p.pad(0.0, 12.0))
         .align_y(Alignment::Center)
-        .width(Length::FillPortion(4));
+        .clip(true)
+        .style(move |_| player_capsule_style(p, p.radius));
 
         let shuffle_color = if self.shuffle { p.accent_soft() } else { p.muted };
         let shuffle_button = control_button(
@@ -3430,6 +5731,10 @@ impl App {
             repeat_active,
         );
 
+        // Центральная капсула: кнопки управления внутри общей подложки.
+        let control_gap = (8.0 * density).clamp(6.0, 12.0);
+        let controls_padding = (14.0 * density).clamp(10.0, 18.0);
+        let controls_width = 44.0 * 4.0 + 56.0 + control_gap * 4.0 + controls_padding * 2.0;
         let controls = container(
             row![
                 shuffle_button,
@@ -3438,77 +5743,119 @@ impl App {
                 next_button,
                 repeat_button
             ]
-            .spacing(10)
+            .spacing(control_gap)
             .align_y(Alignment::Center),
         )
-        .width(Length::FillPortion(3))
-        .align_x(Horizontal::Center);
+        .width(Length::Fixed(controls_width))
+        .height(Length::Fixed(capsule_height))
+        .padding([0.0, controls_padding])
+        .align_x(Horizontal::Center)
+        .align_y(Alignment::Center)
+        .style(move |_| player_capsule_style(p, p.radius));
 
+        // Правая капсула: громкость и процент внутри отдельного «острова».
         let volume_slider = slider(0.0..=1.0, self.status.volume, Message::VolumeChanged)
             .step(0.01_f32)
-            .width(Length::Fixed(150.0))
+            .width(Length::Fill)
             .height(22.0)
             .style(move |_, status| volume_slider_style(p, status));
         let volume_percent = format!("{}%", (self.status.volume * 100.0).round() as u32);
+        let volume_width = (46.0 * density).clamp(38.0, 56.0);
         let volume = container(
             row![
                 icons::volume_icon(p.muted, 18.0),
                 volume_slider,
                 text(volume_percent)
-                    .size(fs - 2.0)
+                    .size((fs - 2.0).max(9.0))
                     .color(p.text)
-                    .width(Length::Fixed(48.0))
+                    .width(Length::Fixed(volume_width))
                     .align_x(Horizontal::Right),
             ]
-            .spacing(10)
+            .spacing((10.0 * density).clamp(8.0, 14.0))
             .align_y(Alignment::Center),
         )
         .width(Length::FillPortion(3))
-        .align_x(Horizontal::Right);
+        .height(Length::Fixed(capsule_height))
+        .padding(p.pad(0.0, 12.0))
+        .align_y(Alignment::Center)
+        .style(move |_| player_capsule_style(p, p.radius));
 
-        let top_row = row![track_info, controls, volume]
-            .spacing(18)
+        let capsules_row = row![left_capsule, controls, volume]
+            .spacing((10.0 * density).clamp(8.0, 14.0))
             .align_y(Alignment::Center)
             .width(Length::Fill);
 
         let duration_secs = current.map(|t| t.duration_secs).unwrap_or(0);
         let duration = duration_secs as f32;
         let max_position = if duration > 0.0 { duration } else { 1.0 };
-        let position = self.seek_preview.unwrap_or(self.status.position).clamp(0.0, max_position);
+        let position = if has_current {
+            self.seek_preview.unwrap_or(self.status.position).clamp(0.0, max_position)
+        } else {
+            0.0
+        };
         let duration_label = if duration_secs > 0 { format_duration(duration_secs) } else { "--:--".into() };
+        let expand = self.seek_expand_value(now).clamp(0.0, 1.0);
+        let seek_height = (24.0 * density).clamp(20.0, 30.0);
 
         let seek_slider = slider(0.0..=max_position, position, Message::SeekChanged)
             .step(0.1_f32)
             .on_release(Message::SeekReleased)
-            .height(18.0)
+            .height(seek_height)
             .width(Length::Fill)
-            .style(move |_, status| seek_slider_style(p, status));
+            .style(move |_, status| seek_slider_style_at(p, status, expand));
 
-        let seek_row = row![
-            text(format_time(position)).size(fs - 2.0).color(p.muted).width(Length::Fixed(56.0)),
-            seek_slider,
+        // Время плавно появляется вместе с увеличением полосы и ползунка.
+        let time_size = (fs - 2.0).max(9.0);
+        let time_color = p.muted.scale_alpha(expand);
+        let time_width = ((54.0 * density).clamp(44.0, 64.0) + 8.0 * density) * expand;
+        let current_time = container(
+            text(format_time(position))
+                .size(time_size)
+                .color(time_color)
+                .wrapping(Wrapping::None),
+        )
+        .width(Length::Fixed(time_width))
+        .clip(true)
+        .align_x(Horizontal::Left)
+        .align_y(Alignment::Center);
+        let total_time = container(
             text(duration_label)
-                .size(fs - 2.0)
-                .color(p.muted)
-                .width(Length::Fixed(56.0))
-                .align_x(Horizontal::Right),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
+                .size(time_size)
+                .color(time_color)
+                .wrapping(Wrapping::None),
+        )
+        .width(Length::Fixed(time_width))
+        .clip(true)
+        .align_x(Horizontal::Right)
+        .align_y(Alignment::Center);
 
-        // Фиксированная высота панели и компактные вертикальные отступы гарантируют,
-        // что нижняя строка с ползунком перемотки и таймерами не срежется у края окна.
+        let seek_row = row![current_time, seek_slider, total_time]
+            .spacing(0)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+
+        // MouseArea ловит наведение на всю зону перемотки, не мешая слайдеру
+        // обрабатывать нажатие и перетаскивание.
+        let seek_area: Element<'_, Message> = MouseArea::new(
+            container(seek_row)
+                .width(Length::Fill)
+                .height(Length::Fixed(seek_height))
+                .align_y(Alignment::Center),
+        )
+        .on_enter(Message::SeekHover(true))
+        .on_exit(Message::SeekHover(false))
+        .into();
+
+        // Верхний ряд — три отдельные капсулы, под ними компактная перемотка.
         container(
-            column![top_row, seek_row]
-                .spacing(8)
+            column![capsules_row, seek_area]
+                .spacing((6.0 * density).clamp(4.0, 8.0))
                 .width(Length::Fill),
         )
         .width(Length::Fill)
-        .height(Length::Fixed(88.0))
-        .padding([4, 24])
+        .padding(p.pad(8.0, 16.0))
         .align_y(Alignment::Center)
-        .style(move |_| player_bar_style(p))
+        .style(move |_| player_dock_style(p))
         .into()
     }
 
@@ -3639,6 +5986,9 @@ impl App {
 
     /// Полностью останавливает фоновые интеграции перед выходом из приложения.
     fn shutdown_integrations(&mut self) {
+        // Сбрасываем открытые оверлеи, чтобы состояние не осталось после выхода.
+        self.track_details_open = false;
+        self.track_details_anim = None;
         // Гарантированно фиксируем громкость и остальные настройки перед закрытием.
         let _ = self.config.save(CONFIG_PATH);
         // Закрываем веб-плеер, чтобы WebView2 не оставался в памяти после выхода.
@@ -3648,6 +5998,14 @@ impl App {
     }
 
     /// Показывает и разворачивает главное окно при выборе трея.
+    /// Применяет или снимает скругление внешних углов главного окна:
+    /// в развёрнутом состоянии окно должно занимать экран без скруглений.
+    fn update_window_rounding(&self) {
+        if let Some(hwnd) = self.main_hwnd {
+            apply_window_rounding(hwnd, self.maximized);
+        }
+    }
+
     fn show_main_window(&mut self) -> Task<Message> {
         self.window_hidden = false;
         self.window_focused = true;
@@ -3700,6 +6058,10 @@ impl App {
                         (None, None) => false,
                         _ => true,
                     };
+                    if track_changed {
+                        // Карточка подробностей не должна показывать устаревший трек.
+                        self.dismiss_track_details();
+                    }
                     if track_changed || self.status.position + 1.0 < previous_position {
                         self.prefetch_requested = false;
                         self.system_sync_dirty = true;
@@ -3995,6 +6357,20 @@ impl App {
             }
             return;
         }
+        if self.about_overlay_visible() || self.track_details_overlay_visible() {
+            // Как и в настройках, процесс веб-плеера не завершаем: музыка
+            // продолжает играть, а окно браузера прячем под оверлеем.
+            let same_service = self
+                .web_player
+                .as_ref()
+                .is_some_and(|process| process.service() == service);
+            if same_service {
+                self.set_web_visible(false);
+            } else if self.web_player.is_some() {
+                self.stop_web_player();
+            }
+            return;
+        }
 
         // Процесс другого сервиса не должен оставаться в памяти ни при каких условиях.
         if self
@@ -4066,10 +6442,37 @@ impl App {
         web_slot_physical_bounds(hwnd, rect)
     }
 
+    /// Открыто или ещё проигрывает анимацию окно «О программе».
+    fn about_overlay_visible(&self) -> bool {
+        self.about_open || self.about_anim.is_some()
+    }
+
+    /// Открыта или ещё проигрывает анимацию карточка подробностей трека.
+    fn track_details_overlay_visible(&self) -> bool {
+        self.track_details_open || self.track_details_anim.is_some()
+    }
+
+    /// Немедленно убирает карточку подробностей трека и возвращает WebView2,
+    /// если он был скрыт под ней.
+    fn dismiss_track_details(&mut self) {
+        if !self.track_details_overlay_visible() {
+            return;
+        }
+        self.track_details_open = false;
+        self.track_details_anim = None;
+        self.sync_web_player();
+        if self.web_player.is_some() {
+            let visible = self.web_should_be_visible();
+            self.set_web_visible(visible);
+        }
+    }
+
     /// Определяет, должен ли встроенный WebView2 быть видимым в данный момент.
     fn web_should_be_visible(&self) -> bool {
         if !self.source.is_web()
             || self.show_settings
+            || self.about_overlay_visible()
+            || self.track_details_overlay_visible()
             || self.window_hidden
             || !self.window_focused
             || self.window_size.width < 32.0
@@ -4206,6 +6609,41 @@ impl App {
         }
     }
 
+    /// Запускает фоновое сканирование локальной папки с возможностью отмены.
+    fn start_local_scan(
+        &mut self,
+        folder: PathBuf,
+        switches_to_local: bool,
+        banner_text: &str,
+    ) -> Task<Message> {
+        if let Some(previous) = self.scan_cancel.take() {
+            previous.store(true, Ordering::Relaxed);
+        }
+        self.scan_serial = self.scan_serial.wrapping_add(1);
+        if self.scan_serial == 0 {
+            self.scan_serial = 1;
+        }
+        let scan_id = self.scan_serial;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.scan_cancel = Some(Arc::clone(&cancel));
+        self.scan_switches_to_local = switches_to_local;
+        self.is_scanning = true;
+        self.show_progress(banner_text);
+        let provider = LocalProvider::new(Some(folder.clone()));
+        Task::perform(
+            async move {
+                run_blocking(move || provider.scan_folder_cancellable(&folder, cancel.as_ref()))
+                    .await
+            },
+            move |result| Message::FolderScanned(scan_id, result),
+        )
+    }
+
+    /// Показывает баннер активного сканирования.
+    fn show_scan_progress(&mut self) {
+        self.show_progress("Сканирование песен");
+    }
+
     /// Показывает краткое информационное сообщение и скрывает его после минимальной паузы.
     fn show_info(&mut self, text: &str) {
         self.show_progress(text);
@@ -4223,20 +6661,17 @@ impl App {
     /// Завершает процесс в баннере: если прошло меньше секунды, оставляет его
     /// до истечения минимального времени показа.
     fn finish_progress(&mut self) {
-        let hide_at = match self.banner.as_ref() {
-            Some(banner) if banner.kind == BannerKind::Progress && banner.finish_at.is_none() => {
-                banner.shown_at + PROGRESS_MIN_DISPLAY
-            }
-            _ => return,
+        let Some(banner) = self.banner.as_mut() else {
+            return;
         };
+        if banner.kind != BannerKind::Progress || banner.finish_at.is_some() {
+            return;
+        }
+        let hide_at = banner.shown_at + PROGRESS_MIN_DISPLAY;
+        banner.finish_at = Some(hide_at);
         let now = Instant::now();
         if now >= hide_at {
-            if let Some(banner) = self.banner.as_mut() {
-                banner.finish_at = Some(hide_at);
-                banner.begin_exit(now);
-            }
-        } else if let Some(banner) = self.banner.as_mut() {
-            banner.finish_at = Some(hide_at);
+            banner.begin_exit(now);
         }
     }
 
@@ -4474,6 +6909,77 @@ fn physical_client_origin(_hwnd: isize) -> Option<(f64, f64)> {
     None
 }
 
+/// Сильно скругляет внешние углы окна через оконный регион Windows.
+/// В развёрнутом состоянии регион снимается, чтобы окно занимало весь экран.
+#[cfg(target_os = "windows")]
+fn apply_window_rounding(hwnd: isize, maximized: bool) {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetWindowRect(hwnd: *mut c_void, rect: *mut Rect) -> i32;
+        fn SetWindowRgn(hwnd: *mut c_void, region: *mut c_void, redraw: i32) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateRoundRectRgn(
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+            width: i32,
+            height: i32,
+        ) -> *mut c_void;
+        fn DeleteObject(object: *mut c_void) -> i32;
+    }
+
+    let handle = hwnd as *mut c_void;
+    unsafe {
+        if maximized {
+            // В развёрнутом окне углы должны быть прямыми.
+            SetWindowRgn(handle, std::ptr::null_mut(), 1);
+            return;
+        }
+        let mut rect = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetWindowRect(handle, &mut rect) == 0 {
+            return;
+        }
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let scale = window_dpi_scale(hwnd);
+        let radius = ((20.0 * scale).round() as i32).clamp(2, width.min(height) / 2);
+        let diameter = radius * 2;
+        let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+        if region.is_null() {
+            return;
+        }
+        // При успехе система сама владеет регионом, при ошибке освобождаем его.
+        if SetWindowRgn(handle, region, 1) == 0 {
+            DeleteObject(region);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_window_rounding(_hwnd: isize, _maximized: bool) {}
+
 /// Масштаб DPI окна (`GetDpiForWindow / 96`): переводит логические пиксели
 /// iced в физические пиксели Windows без расхождения при 125% / 150%.
 #[cfg(target_os = "windows")]
@@ -4549,6 +7055,86 @@ fn main_window_is_iconic(_hwnd: isize) -> bool {
     false
 }
 
+/// Проверяет, развёрнуто ли главное окно.
+#[cfg(target_os = "windows")]
+fn main_window_is_maximized(hwnd: isize) -> bool {
+    use std::ffi::c_void;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsZoomed(hwnd: *mut c_void) -> i32;
+    }
+
+    // Безопасность: IsZoomed только читает состояние переданного окна.
+    unsafe { IsZoomed(hwnd as *mut c_void) != 0 }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn main_window_is_maximized(_hwnd: isize) -> bool {
+    false
+}
+
+/// Запускает нативное изменение размера окна за край или угол.
+/// При `decorations: false` winit не оставляет рамки ресайза, поэтому
+/// имитируем нажатие на невидимую границу так же, как это делает winit.
+#[cfg(target_os = "windows")]
+fn start_native_window_resize(hwnd: isize, direction: ResizeDirection) {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Points {
+        x: i16,
+        y: i16,
+    }
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetCursorPos(point: *mut Point) -> i32;
+        fn ReleaseCapture() -> i32;
+        fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+
+    const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+    let hit_test = match direction {
+        ResizeDirection::Left => 10,
+        ResizeDirection::Right => 11,
+        ResizeDirection::Top => 12,
+        ResizeDirection::TopLeft => 13,
+        ResizeDirection::TopRight => 14,
+        ResizeDirection::Bottom => 15,
+        ResizeDirection::BottomLeft => 16,
+        ResizeDirection::BottomRight => 17,
+    };
+    let mut point = Point { x: 0, y: 0 };
+    // Безопасность: hwnd принадлежит главному окну, GetCursorPos пишет
+    // в валидную локальную переменную, PostMessageW не разыменовывает указатели.
+    unsafe {
+        if GetCursorPos(&mut point) == 0 {
+            return;
+        }
+        let points = Points {
+            x: point.x as i16,
+            y: point.y as i16,
+        };
+        ReleaseCapture();
+        PostMessageW(
+            hwnd as *mut c_void,
+            WM_NCLBUTTONDOWN,
+            hit_test,
+            &points as *const Points as isize,
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn start_native_window_resize(_hwnd: isize, _direction: ResizeDirection) {}
+
 /// Извлекает нативный Win32 HWND из окна iced (нужен souvlaki в Windows).
 fn extract_window_handle(handle: window::raw_window_handle::WindowHandle<'_>) -> Option<isize> {
     #[cfg(target_os = "windows")]
@@ -4613,13 +7199,102 @@ fn round_icon_button<'a>(p: Palette, icon: Element<'a, Message>, message: Messag
     .into()
 }
 
-fn settings_button<'a>(p: Palette, active: bool) -> Element<'a, Message> {
+/// Ширина невидимой зоны перетаскивания окна слева от кнопок.
+const WINDOW_DRAG_HANDLE_WIDTH: f32 = 56.0;
+/// Отступ кнопок окна от правого края.
+const WINDOW_CONTROLS_RIGHT_PADDING: f32 = 10.0;
+
+/// Размеры кнопок окна и ширина области справа, которую нужно освободить
+/// в верхних строках контента, чтобы они не перекрывались с кнопками окна.
+fn window_controls_metrics(p: Palette) -> (f32, f32, f32, f32) {
+    let button_height = (22.0 * p.density).clamp(20.0, 24.0);
+    let button_width = (button_height * 1.35).clamp(26.0, 34.0);
+    let icon_size = (button_height * 0.5).clamp(10.0, 13.0);
+    let reserved = WINDOW_CONTROLS_RIGHT_PADDING
+        + WINDOW_DRAG_HANDLE_WIDTH
+        + 4.0
+        + button_width * 3.0
+        + 4.0 * 2.0;
+    (button_height, button_width, icon_size, reserved)
+}
+
+/// Компактная кнопка окна (свернуть, развернуть, закрыть).
+fn title_bar_button<'a>(
+    p: Palette,
+    icon: Element<'a, Message>,
+    message: Message,
+    width: f32,
+    height: f32,
+) -> Element<'a, Message> {
+    button(
+        container(icon)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Horizontal::Center)
+            .align_y(Alignment::Center),
+    )
+    .width(Length::Fixed(width))
+    .height(Length::Fixed(height))
+    .padding(0)
+    .style(move |_, status| title_bar_button_style(p, status))
+    .on_press(message)
+    .into()
+}
+
+/// Невидимая зона изменения размера окна с курсором нужного направления.
+fn window_resize_zone<'a>(
+    direction: ResizeDirection,
+    cursor: mouse::Interaction,
+    width: Length,
+    height: Length,
+    align_x: Horizontal,
+    align_y: Alignment,
+) -> Element<'a, Message> {
+    let area = MouseArea::new(
+        container(horizontal_space())
+            .width(width)
+            .height(height),
+    )
+    .on_press(Message::WindowResizeStart(direction))
+    .interaction(cursor);
+    container(area)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(align_x)
+        .align_y(align_y)
+        .into()
+}
+
+/// Создаёт обработчик вьюпорта `scrollable` для указанной области прокрутки.
+fn scroll_viewport_message(area: SmoothScrollArea) -> impl Fn(scrollable::Viewport) -> Message {
+    move |viewport: scrollable::Viewport| {
+        let offset = viewport.absolute_offset();
+        let max_scroll_y = (viewport.content_bounds().height - viewport.bounds().height).max(0.0);
+        Message::SmoothScrollViewport {
+            area,
+            y: offset.y,
+            max_scroll_y,
+        }
+    }
+}
+
+fn settings_button<'a>(p: Palette, active: bool, radians: f32) -> Element<'a, Message> {
     let color = if active { p.on_accent() } else { p.text };
-    round_icon_button(p, icons::settings_icon(color, 18.0), Message::OpenSettings, active)
+    round_icon_button(
+        p,
+        icons::settings_icon(color, 18.0, radians),
+        Message::OpenSettings,
+        active,
+    )
 }
 
 fn reload_button<'a>(p: Palette) -> Element<'a, Message> {
-    round_icon_button(p, icons::refresh_icon(p.text, 18.0), Message::ReloadConfig, false)
+    round_icon_button(
+        p,
+        icons::refresh_icon(p.text, 18.0),
+        Message::RefreshLocalLibrary,
+        false,
+    )
 }
 
 /// Кнопка навигации встроенного браузера (назад / вперёд / обновить).
@@ -4702,9 +7377,8 @@ fn web_bar_tooltip<'a>(
                 background: Some(Background::Color(p.elevated())),
                 text_color: Some(p.text),
                 border: Border {
-                    color: p.border,
-                    width: 1.0,
                     radius: 8.0.into(),
+                    ..Default::default()
                 },
                 ..Default::default()
             }),
@@ -4713,7 +7387,7 @@ fn web_bar_tooltip<'a>(
     .into()
 }
 
-/// Мягкая капсула-закладка в верхней части области веб-плеера.
+/// Мягкая кнопка-капля закладки в верхней части области веб-плеера.
 fn web_bar_tab_style(p: Palette, status: button::Status) -> button::Style {
     let background = match status {
         button::Status::Hovered => p.hover(),
@@ -4721,16 +7395,16 @@ fn web_bar_tab_style(p: Palette, status: button::Status) -> button::Style {
         button::Status::Disabled => p.surface,
         button::Status::Active => p.elevated(),
     };
-    button::Style {
-        background: Some(Background::Color(background)),
-        text_color: p.text,
-        border: Border {
-            color: p.border,
-            width: 1.0,
-            radius: 10.0.into(),
+    animated_button_style(
+        p,
+        status,
+        background,
+        p.text,
+        Border {
+            radius: button_shape_radius(10.0),
+            ..Default::default()
         },
-        shadow: Default::default(),
-    }
+    )
 }
 
 /// Тёмная панель навигации встроенного браузера в стиле iOS.
@@ -4738,21 +7412,21 @@ fn browser_toolbar_style(p: Palette) -> container::Style {
     container::Style {
         background: Some(Background::Color(p.surface)),
         text_color: Some(p.text),
-        border: if p.glass {
-            p.glass_border(p.radius)
-        } else {
-            Border {
-                color: p.border_color,
-                width: p.border_width.max(1.0),
-                radius: p.radius.into(),
-            }
-        },
+        border: p.glass_border(p.radius),
         ..Default::default()
     }
 }
 
-fn source_item<'a>(p: Palette, source: SourceKind, active: bool) -> Element<'a, Message> {
-    let color = if active { p.accent_soft() } else { p.text };
+fn source_item<'a>(
+    p: Palette,
+    source: SourceKind,
+    active: bool,
+    highlight: f32,
+    animation: bool,
+) -> Element<'a, Message> {
+    // Во время перетекания капли цвет иконки и текста плавно переходит
+    // от обычного к акцентному, а фон рисует отдельный слой анимации.
+    let color = mix(p.text, p.accent_soft(), highlight.clamp(0.0, 1.0));
     let icon = match source {
         SourceKind::Local => icons::local_icon(color, 16.0),
         SourceKind::Yandex => icons::yandex_icon(color, 18.0),
@@ -4767,14 +7441,31 @@ fn source_item<'a>(p: Palette, source: SourceKind, active: bool) -> Element<'a, 
     )
     .width(Length::Fill)
     .padding([10, 12])
-    .style(move |_, status| source_button_style(p, status, active))
+    .style(move |_, status| {
+        if animation {
+            button::Style {
+                background: None,
+                text_color: color,
+                border: Border::default(),
+                shadow: Shadow::default(),
+            }
+        } else {
+            source_button_style(p, status, active)
+        }
+    })
     .on_press(Message::SelectSource(source))
     .into()
 }
 
 /// Компактная кнопка-иконка источника для узкого сайдбара «Только иконки».
-fn compact_source_button<'a>(p: Palette, source: SourceKind, active: bool) -> Element<'a, Message> {
-    let color = if active { p.on_accent() } else { p.text };
+fn compact_source_button<'a>(
+    p: Palette,
+    source: SourceKind,
+    active: bool,
+    highlight: f32,
+    animation: bool,
+) -> Element<'a, Message> {
+    let color = mix(p.text, p.on_accent(), highlight.clamp(0.0, 1.0));
     let icon = match source {
         SourceKind::Local => icons::local_icon(color, 18.0),
         SourceKind::Yandex => icons::yandex_icon(color, 20.0),
@@ -4791,7 +7482,18 @@ fn compact_source_button<'a>(p: Palette, source: SourceKind, active: bool) -> El
     .width(Length::Fixed(44.0))
     .height(Length::Fixed(44.0))
     .padding(0)
-    .style(move |_, status| icon_button_style(p, status, active))
+    .style(move |_, status| {
+        if animation {
+            button::Style {
+                background: None,
+                text_color: color,
+                border: Border::default(),
+                shadow: Shadow::default(),
+            }
+        } else {
+            icon_button_style(p, status, active)
+        }
+    })
     .on_press(Message::SelectSource(source));
     tooltip(
         button,
@@ -4801,9 +7503,8 @@ fn compact_source_button<'a>(p: Palette, source: SourceKind, active: bool) -> El
                 background: Some(Background::Color(p.elevated())),
                 text_color: Some(p.text),
                 border: Border {
-                    color: p.border_color,
-                    width: 1.0,
                     radius: 8.0.into(),
+                    ..Default::default()
                 },
                 ..Default::default()
             }),
@@ -4862,15 +7563,23 @@ fn web_account_row<'a>(p: Palette, service: WebService) -> Element<'a, Message> 
 }
 
 /// iOS-переключатель для строк настроек.
-fn settings_switch<'a>(p: Palette, enabled: bool, message: Message) -> Element<'a, Message> {
-    settings_switch_maybe(p, enabled, Some(message))
+fn settings_switch<'a>(
+    p: Palette,
+    enabled: bool,
+    value: f32,
+    message: Message,
+) -> Element<'a, Message> {
+    settings_switch_maybe(p, enabled, value, Some(message))
 }
 
 /// iOS-переключатель с опциональной блокировкой: при `None` он некликабелен
-/// и отрисовывается приглушённым стилем.
+/// и отрисовывается приглушённым стилем. `value` — текущее положение бегунка
+/// (0 — выключен, 1 — включён); во время анимации оно может слегка выходить
+/// за эти пределы, создавая отскок.
 fn settings_switch_maybe<'a>(
     p: Palette,
     enabled: bool,
+    value: f32,
     message: Option<Message>,
 ) -> Element<'a, Message> {
     let knob = container(horizontal_space())
@@ -4881,21 +7590,25 @@ fn settings_switch_maybe<'a>(
             border: Border { radius: 12.0.into(), ..Default::default() },
             ..Default::default()
         });
+    // Дорожка шириной 52 px с отступом 3 px и бегунком 24 px: ход 22 px.
+    // При перелёте ease_out_back бегунок остаётся в пределах дорожки.
+    let knob_x = (3.0 + 22.0 * value).max(0.0);
     let interactive = message.is_some();
     button(
-        container(knob)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(3)
-            .align_x(if enabled { Horizontal::Right } else { Horizontal::Left })
-            .align_y(Alignment::Center),
+        container(row![
+            horizontal_space().width(Length::Fixed(knob_x)),
+            knob,
+        ])
+        .width(Length::Fixed(52.0))
+        .height(Length::Fixed(30.0))
+        .align_y(Alignment::Center),
     )
     .width(Length::Fixed(52.0))
     .height(Length::Fixed(30.0))
     .padding(0)
     .style(move |_, status| {
         if interactive {
-            switch_style(p, status, enabled)
+            switch_style(p, status, value)
         } else {
             locked_switch_style(p, enabled)
         }
@@ -4957,9 +7670,8 @@ fn accent_swatch_button<'a>(
                 background: Some(Background::Color(p.elevated())),
                 text_color: Some(p.text),
                 border: Border {
-                    color: p.border_color,
-                    width: 1.0,
                     radius: 8.0.into(),
+                    ..Default::default()
                 },
                 ..Default::default()
             }),
@@ -4968,7 +7680,7 @@ fn accent_swatch_button<'a>(
     .into()
 }
 
-/// Стиль круглой кнопки-капсулы акцентного цвета.
+/// Стиль кнопки-капли для выбора акцентного цвета.
 fn accent_swatch_style(p: Palette, status: button::Status, selected: bool) -> button::Style {
     let background = match status {
         button::Status::Hovered => p.hover(),
@@ -4986,27 +7698,22 @@ fn accent_swatch_style(p: Palette, status: button::Status, selected: bool) -> bu
         Border {
             color: p.text,
             width: 2.0,
-            radius: 19.0.into(),
+            radius: button_shape_radius(19.0),
         }
     } else if matches!(status, button::Status::Hovered) {
         Border {
             color: p.border_color,
             width: 1.0,
-            radius: 19.0.into(),
+            radius: button_shape_radius(19.0),
         }
     } else {
         Border {
             color: Color::TRANSPARENT,
             width: 1.0,
-            radius: 19.0.into(),
+            radius: button_shape_radius(19.0),
         }
     };
-    button::Style {
-        background: Some(Background::Color(background)),
-        text_color: p.text,
-        border,
-        shadow: Default::default(),
-    }
+    animated_button_style(p, status, background, p.text, border)
 }
 
 /// Возвращает имя темы по умолчанию: `dark`, если она есть, иначе первую доступную.
@@ -5144,7 +7851,6 @@ fn notice_banner<'a>(p: Palette, banner: &StatusBanner) -> Element<'a, Message> 
     let vertical_padding = metrics.vertical_padding.max(0.0);
     let content: Element<'a, Message> = match banner.kind {
         BannerKind::Progress => {
-            let border_color = mix(p.accent, p.surface, 0.45);
             let radius = p.control_radius();
             container(
                 text(banner.animated_text())
@@ -5158,9 +7864,8 @@ fn notice_banner<'a>(p: Palette, banner: &StatusBanner) -> Element<'a, Message> 
                 background: Some(Background::Color(p.surface)),
                 text_color: Some(p.text),
                 border: Border {
-                    color: border_color,
-                    width: 1.0,
                     radius: radius.into(),
+                    ..Default::default()
                 },
                 ..Default::default()
             })
@@ -5169,11 +7874,8 @@ fn notice_banner<'a>(p: Palette, banner: &StatusBanner) -> Element<'a, Message> 
         BannerKind::Error => {
             let background = p.error_bg();
             let text_color = p.error_text();
-            let error_accent = Color::from_rgb(0.85, 0.25, 0.3);
-            // Мягкая рамка и подложка бейджа в тон тёмно-красному баннеру.
+            // Мягкая подложка бейджа в тон тёмно-красному баннеру.
             let badge_background = mix(background, text_color, 0.16);
-            let badge_border = mix(background, text_color, 0.34);
-            let outer_border = mix(background, error_accent, 0.5);
             let radius = p.control_radius();
             let remaining = banner.remaining_seconds(now);
             let badge = container(
@@ -5188,9 +7890,8 @@ fn notice_banner<'a>(p: Palette, banner: &StatusBanner) -> Element<'a, Message> 
             .style(move |_| container::Style {
                 background: Some(Background::Color(badge_background)),
                 border: Border {
-                    color: badge_border,
-                    width: 1.0,
                     radius: 8.0.into(),
+                    ..Default::default()
                 },
                 ..Default::default()
             });
@@ -5212,9 +7913,8 @@ fn notice_banner<'a>(p: Palette, banner: &StatusBanner) -> Element<'a, Message> 
                 background: Some(Background::Color(background)),
                 text_color: Some(text_color),
                 border: Border {
-                    color: outer_border,
-                    width: 1.0,
                     radius: radius.into(),
+                    ..Default::default()
                 },
                 ..Default::default()
             })
@@ -5253,6 +7953,73 @@ impl<'a> iced::advanced::Widget<Message, iced::Theme, iced::Renderer> for Banner
 
     fn diff(&self, tree: &mut iced::advanced::widget::Tree) {
         self.content.as_widget().diff(tree);
+    }
+
+    fn operate(
+        &self,
+        state: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.content
+                .as_widget()
+                .operate(state, child_layout, renderer, operation);
+        }
+    }
+
+    fn on_event(
+        &mut self,
+        state: &mut iced::advanced::widget::Tree,
+        event: iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) -> event::Status {
+        // Полностью свёрнутый баннер не должен перехватывать события.
+        if self.reveal <= 0.0 {
+            return event::Status::Ignored;
+        }
+        match layout.children().next() {
+            Some(child_layout) => self.content.as_widget_mut().on_event(
+                state,
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            ),
+            None => event::Status::Ignored,
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        if self.reveal <= 0.0 {
+            return mouse::Interaction::None;
+        }
+        match layout.children().next() {
+            Some(child_layout) => self.content.as_widget().mouse_interaction(
+                state,
+                child_layout,
+                cursor,
+                viewport,
+                renderer,
+            ),
+            None => mouse::Interaction::None,
+        }
     }
 
     fn size(&self) -> Size<Length> {
@@ -5297,10 +8064,28 @@ impl<'a> iced::advanced::Widget<Message, iced::Theme, iced::Renderer> for Banner
         if bounds.height <= 0.0 {
             return;
         }
-        let Some(clipped) = bounds.intersection(viewport) else {
+        let Some(child_layout) = layout.children().next() else {
             return;
         };
-        let Some(child_layout) = layout.children().next() else {
+
+        // Полностью раскрытый баннер рисуем без отдельного слоя обрезки:
+        // иначе скруглённая рамка и сглаживание у нижнего края срезаются
+        // границей этого слоя и баннер выглядит обрезанным.
+        let fully_visible = self.reveal >= 1.0 && self.offset_y.abs() <= f32::EPSILON;
+        if fully_visible {
+            self.content.as_widget().draw(
+                tree,
+                renderer,
+                theme,
+                style,
+                child_layout,
+                cursor,
+                viewport,
+            );
+            return;
+        }
+
+        let Some(clipped) = bounds.intersection(viewport) else {
             return;
         };
         renderer.with_layer(clipped, |renderer| {
@@ -5469,6 +8254,469 @@ impl<'a> iced::advanced::Widget<Message, iced::Theme, iced::Renderer> for Palett
                 &clipped,
             );
         });
+    }
+}
+
+/// Слой анимации переключения источников: рисует обычные фоновые кнопки,
+/// полупрозрачный шлейф и перетекающую каплю активной подсветки, а иконки и
+/// подписи рисует поверх, чтобы они оставались чёткими.
+/// Слот панели управления музыкой с плавной обрезкой по высоте.
+/// Содержимое всегда раскладывается в полную высоту, а видимая часть
+/// плавно уменьшается или увеличивается без сжатия самих элементов.
+struct PlayerSlot<'a> {
+    content: Element<'a, Message>,
+    visibility: f32,
+    /// Прижатие содержимого к нижней границе слота (для верхней панели).
+    anchor_end: bool,
+}
+
+impl<'a> PlayerSlot<'a> {
+    fn new(content: Element<'a, Message>, visibility: f32, anchor_end: bool) -> Self {
+        Self {
+            content,
+            visibility: visibility.clamp(0.0, 1.0),
+            anchor_end,
+        }
+    }
+}
+
+impl<'a> iced::advanced::Widget<Message, iced::Theme, iced::Renderer> for PlayerSlot<'a> {
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&self, tree: &mut iced::advanced::widget::Tree) {
+        self.content.as_widget().diff(tree);
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Shrink)
+    }
+
+    fn layout(
+        &self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &iced::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        // Раскладываем панель в полную высоту, а слот получает только
+        // видимую её часть; смещение задаёт направление выезда.
+        let child = self
+            .content
+            .as_widget()
+            .layout(tree, renderer, &limits.width(Length::Fill));
+        let full = child.size();
+        let height = (full.height * self.visibility).clamp(0.0, full.height);
+        let offset_y = if self.anchor_end {
+            height - full.height
+        } else {
+            0.0
+        };
+        let child = child.move_to(Point::new(0.0, offset_y));
+        iced::advanced::layout::Node::with_children(
+            Size::new(full.width, height),
+            vec![child],
+        )
+    }
+
+    fn operate(
+        &self,
+        state: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.content
+                .as_widget()
+                .operate(state, child_layout, renderer, operation);
+        }
+    }
+
+    fn on_event(
+        &mut self,
+        state: &mut iced::advanced::widget::Tree,
+        event: iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) -> event::Status {
+        if self.visibility <= 0.001 || cursor.position_in(layout.bounds()).is_none() {
+            return event::Status::Ignored;
+        }
+        match layout.children().next() {
+            Some(child_layout) => self.content.as_widget_mut().on_event(
+                state,
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            ),
+            None => event::Status::Ignored,
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        if self.visibility <= 0.001 || cursor.position_in(layout.bounds()).is_none() {
+            return mouse::Interaction::None;
+        }
+        match layout.children().next() {
+            Some(child_layout) => self.content.as_widget().mouse_interaction(
+                state,
+                child_layout,
+                cursor,
+                viewport,
+                renderer,
+            ),
+            None => mouse::Interaction::None,
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        state: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &iced::Renderer,
+        translation: iced::Vector,
+    ) -> Option<
+        iced::advanced::overlay::Element<'b, Message, iced::Theme, iced::Renderer>,
+    > {
+        if self.visibility <= 0.001 {
+            return None;
+        }
+        let child_layout = layout.children().next()?;
+        self.content
+            .as_widget_mut()
+            .overlay(state, child_layout, renderer, translation)
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let Some(child_layout) = layout.children().next() else {
+            return;
+        };
+        let Some(clipped_viewport) = layout.bounds().intersection(viewport) else {
+            return;
+        };
+        if clipped_viewport.width <= 0.0 || clipped_viewport.height <= 0.0 {
+            return;
+        }
+        self.content.as_widget().draw(
+            tree,
+            renderer,
+            theme,
+            style,
+            child_layout,
+            cursor,
+            &clipped_viewport,
+        );
+    }
+}
+
+struct SourceSwitchLayer<'a> {
+    content: Element<'a, Message>,
+    palette: Palette,
+    compact: bool,
+    from_idx: usize,
+    to_idx: usize,
+    raw: f32,
+    eased: f32,
+}
+
+impl<'a> iced::advanced::Widget<Message, iced::Theme, iced::Renderer> for SourceSwitchLayer<'a> {
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&self, tree: &mut iced::advanced::widget::Tree) {
+        self.content.as_widget().diff(tree);
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Shrink)
+    }
+
+    fn layout(
+        &self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &iced::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        let child = self.content.as_widget().layout(tree, renderer, limits);
+        let size = child.size();
+        iced::advanced::layout::Node::with_children(size, vec![child])
+    }
+
+    fn operate(
+        &self,
+        state: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        if let Some(child_layout) = layout.children().next() {
+            self.content
+                .as_widget()
+                .operate(state, child_layout, renderer, operation);
+        }
+    }
+
+    fn on_event(
+        &mut self,
+        state: &mut iced::advanced::widget::Tree,
+        event: iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) -> event::Status {
+        match layout.children().next() {
+            Some(child_layout) => self.content.as_widget_mut().on_event(
+                state,
+                event,
+                child_layout,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            ),
+            None => event::Status::Ignored,
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        match layout.children().next() {
+            Some(child_layout) => self.content.as_widget().mouse_interaction(
+                state,
+                child_layout,
+                cursor,
+                viewport,
+                renderer,
+            ),
+            None => mouse::Interaction::None,
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        state: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &iced::Renderer,
+        translation: iced::Vector,
+    ) -> Option<
+        iced::advanced::overlay::Element<'b, Message, iced::Theme, iced::Renderer>,
+    > {
+        // Пробрасываем всплывающие подсказки компактных кнопок.
+        let child_layout = layout.children().next()?;
+        self.content
+            .as_widget_mut()
+            .overlay(state, child_layout, renderer, translation)
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        use iced::advanced::renderer::Quad;
+
+        let Some(column_layout) = layout.children().next() else {
+            return;
+        };
+        let item_bounds: Vec<Rectangle> = column_layout
+            .children()
+            .map(|child| child.bounds())
+            .collect();
+        let p = self.palette;
+        let radius_hint = if self.compact { 18.0 } else { p.control_radius() };
+        let base_radius = button_shape_radius(radius_hint);
+        let inactive_base = if self.compact { p.elevated() } else { p.bg };
+
+        // Сначала рисуем обычные (неактивные) фоны всех кнопок — так кнопки
+        // не «мигают» при старте и финише анимации.
+        for bounds in &item_bounds {
+            if bounds.width <= 0.0 || bounds.height <= 0.0 {
+                continue;
+            }
+            let button::Style {
+                background,
+                border,
+                shadow,
+                ..
+            } = animated_button_style(
+                p,
+                button::Status::Active,
+                inactive_base,
+                p.text,
+                Border {
+                    radius: base_radius,
+                    ..Default::default()
+                },
+            );
+            if let Some(background) = background {
+                renderer.fill_quad(
+                    Quad {
+                        bounds: *bounds,
+                        border,
+                        shadow,
+                    },
+                    background,
+                );
+            }
+        }
+
+        let source_rects = item_bounds.get(self.from_idx).zip(item_bounds.get(self.to_idx));
+        if let Some((&from, &to)) = source_rects {
+            let from_center = Point::new(
+                from.x + from.width / 2.0,
+                from.y + from.height / 2.0,
+            );
+            let to_center = Point::new(to.x + to.width / 2.0, to.y + to.height / 2.0);
+            let drop_cx = from_center.x + (to_center.x - from_center.x) * self.eased;
+            let drop_cy = from_center.y + (to_center.y - from_center.y) * self.eased;
+            let stretch = (std::f32::consts::PI * self.raw).sin().clamp(0.0, 1.0);
+            let base_w = from.width + (to.width - from.width) * self.eased;
+            let base_h = from.height + (to.height - from.height) * self.eased;
+            let drop_w = (base_w * (1.0 - 0.12 * stretch)).max(1.0);
+            let drop_h = (base_h * (1.0 + 0.46 * stretch)).max(1.0);
+            let active_base = if self.compact { p.accent } else { p.selected() };
+            let active_color = if self.compact {
+                p.on_accent()
+            } else {
+                p.accent_soft()
+            };
+
+            // Полупрозрачный шлейф тянется от исходной кнопки к капле и тает
+            // к концу движения, создавая эффект перетекания воды.
+            let trail_alpha = 0.26 * stretch;
+            if trail_alpha > 0.004 {
+                let trail_cx = (from_center.x + drop_cx) / 2.0;
+                let trail_cy = (from_center.y + drop_cy) / 2.0;
+                let dx = drop_cx - from_center.x;
+                let dy = drop_cy - from_center.y;
+                let distance = (dx * dx + dy * dy).sqrt();
+                let trail_w = (drop_w * 0.32).max(1.0);
+                let trail_h = (distance + drop_h * 0.45).max(1.0);
+                let trail_bounds = Rectangle {
+                    x: trail_cx - trail_w / 2.0,
+                    y: trail_cy - trail_h / 2.0,
+                    width: trail_w,
+                    height: trail_h,
+                };
+                let trail_pill = trail_w.min(trail_h) / 2.0;
+                let trail_radius = Radius {
+                    top_left: trail_pill,
+                    top_right: trail_pill,
+                    bottom_right: trail_pill,
+                    bottom_left: trail_pill,
+                };
+                let trail_bg = animated_button_background(p, active_base).scale_alpha(trail_alpha);
+                renderer.fill_quad(
+                    Quad {
+                        bounds: trail_bounds,
+                        border: Border {
+                            radius: trail_radius,
+                            ..Default::default()
+                        },
+                        shadow: Shadow::default(),
+                    },
+                    trail_bg,
+                );
+            }
+
+            // Сама капля: вытягивается по вертикали в полёте, слегка
+            // сплющивается у цели и принимает форму кнопки текущего вида.
+            let drop_pill = drop_w.min(drop_h) / 2.0;
+            let drop_radius = morph_radius(base_radius, drop_pill, smoothstep(stretch));
+            let drop_style = animated_button_style(
+                p,
+                button::Status::Active,
+                active_base,
+                active_color,
+                Border {
+                    radius: drop_radius,
+                    ..Default::default()
+                },
+            );
+            if let Some(background) = drop_style.background {
+                renderer.fill_quad(
+                    Quad {
+                        bounds: Rectangle {
+                            x: drop_cx - drop_w / 2.0,
+                            y: drop_cy - drop_h / 2.0,
+                            width: drop_w,
+                            height: drop_h,
+                        },
+                        border: drop_style.border,
+                        shadow: drop_style.shadow,
+                    },
+                    background,
+                );
+            }
+        }
+
+        self.content.as_widget().draw(
+            tree,
+            renderer,
+            theme,
+            style,
+            column_layout,
+            cursor,
+            viewport,
+        );
     }
 }
 
@@ -5774,6 +9022,138 @@ fn format_duration(duration_secs: u64) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
 }
 
+/// Человекочитаемое название источника трека по полю `provider`.
+fn provider_label(provider: &str) -> &'static str {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "local" => "Локально",
+        "yandex" => "Яндекс Музыка",
+        "vk" => "VK Музыка",
+        "spotify" => "Spotify",
+        _ => "Другой источник",
+    }
+}
+
+/// Текущая фаза анимации градиента кнопок в диапазоне 0.0..1.0.
+fn button_animation_phase() -> f32 {
+    let start = BUTTON_ANIM_START.get_or_init(Instant::now);
+    let period = BUTTON_GRADIENT_PERIOD.as_secs_f32().max(f32::EPSILON);
+    (start.elapsed().as_secs_f32() / period).fract()
+}
+
+/// Применяет выбранную в настройках форму кнопок и значков.
+fn set_button_shape(shape: &str) {
+    let value = match shape.trim().to_lowercase().as_str() {
+        "drop" => BUTTON_SHAPE_DROP,
+        "round" => BUTTON_SHAPE_ROUND,
+        _ => BUTTON_SHAPE_ROUNDED,
+    };
+    BUTTON_SHAPE.store(value, Ordering::Relaxed);
+}
+
+/// Радиусы углов кнопки с учётом выбранной формы: «капля» — один угол острее,
+/// «скруглённая» — равномерное скругление, «круглая» — круг/капсула.
+fn button_shape_radius(radius: f32) -> Radius {
+    match BUTTON_SHAPE.load(Ordering::Relaxed) {
+        BUTTON_SHAPE_ROUNDED => {
+            let round = radius.max(0.0);
+            Radius {
+                top_left: round,
+                top_right: round,
+                bottom_right: round,
+                bottom_left: round,
+            }
+        }
+        BUTTON_SHAPE_ROUND => {
+            // Большой радиус iced ограничивает половиной меньшей стороны:
+            // квадратные кнопки становятся круглыми, широкие — капсулой.
+            let pill = 999.0;
+            Radius {
+                top_left: pill,
+                top_right: pill,
+                bottom_right: pill,
+                bottom_left: pill,
+            }
+        }
+        _ => {
+            let round = radius.max(4.0);
+            let tail = (radius * 0.34).clamp(3.0, 8.0);
+            Radius {
+                top_left: tail,
+                top_right: round,
+                bottom_right: round,
+                bottom_left: round,
+            }
+        }
+    }
+}
+
+/// Анимированный градиентный фон кнопки: переливается между базовым,
+/// акцентным и затемнённым оттенками; прозрачный фон остаётся прозрачным.
+fn animated_button_background(p: Palette, base: Color) -> Background {
+    if base.a <= 0.0 {
+        return Background::Color(base);
+    }
+    let phase = button_animation_phase();
+    let wave = (phase * std::f32::consts::TAU).sin();
+    let highlight = mix(base, p.accent, 0.30 + 0.12 * wave);
+    let light = mix(
+        base,
+        Color::WHITE,
+        if p.is_light() { 0.14 } else { 0.10 + 0.05 * wave },
+    );
+    let deep = mix(base, Color::BLACK, 0.10 - 0.04 * wave);
+    // Угол плавно покачивается вокруг диагонали сверху слева вниз направо.
+    let angle = std::f32::consts::FRAC_PI_4 * 3.0 + wave * 0.35;
+    Background::Gradient(Gradient::Linear(Linear {
+        angle: angle.into(),
+        stops: [
+            Some(ColorStop { offset: 0.0, color: light }),
+            Some(ColorStop { offset: 0.5, color: highlight }),
+            Some(ColorStop { offset: 1.0, color: deep }),
+            None,
+            None,
+            None,
+            None,
+            None,
+        ],
+    }))
+}
+
+/// Собирает стиль кнопки-капли с анимированным градиентом и мягким свечением.
+fn animated_button_style(
+    p: Palette,
+    status: button::Status,
+    background: Color,
+    text_color: Color,
+    border: Border,
+) -> button::Style {
+    let disabled = matches!(status, button::Status::Disabled);
+    let glow_alpha = match status {
+        button::Status::Hovered => 0.32,
+        button::Status::Pressed => 0.20,
+        button::Status::Active => 0.16,
+        button::Status::Disabled => 0.0,
+    };
+    let shadow = if disabled || background.a <= 0.0 {
+        Shadow::default()
+    } else {
+        Shadow {
+            color: Color { a: glow_alpha, ..p.accent },
+            offset: iced::Vector::new(
+                0.0,
+                if matches!(status, button::Status::Pressed) { 1.0 } else { 2.0 },
+            ),
+            blur_radius: if matches!(status, button::Status::Hovered) { 14.0 } else { 8.0 },
+        }
+    };
+    button::Style {
+        background: Some(animated_button_background(p, background)),
+        text_color,
+        border,
+        shadow,
+    }
+}
+
 fn primary_button_style(p: Palette, status: button::Status) -> button::Style {
     let (background, text_color) = match status {
         button::Status::Active => (p.accent, p.on_accent()),
@@ -5781,12 +9161,13 @@ fn primary_button_style(p: Palette, status: button::Status) -> button::Style {
         button::Status::Pressed => (p.accent_pressed(), p.on_accent()),
         button::Status::Disabled => (p.elevated(), p.muted),
     };
-    button::Style {
-        background: Some(Background::Color(background)),
+    animated_button_style(
+        p,
+        status,
+        background,
         text_color,
-        border: Border { radius: p.radius.into(), ..Default::default() },
-        shadow: Default::default(),
-    }
+        Border { radius: button_shape_radius(p.radius), ..Default::default() },
+    )
 }
 
 fn secondary_button_style(p: Palette, status: button::Status) -> button::Style {
@@ -5796,12 +9177,16 @@ fn secondary_button_style(p: Palette, status: button::Status) -> button::Style {
         button::Status::Pressed => (p.border, p.accent_soft()),
         button::Status::Disabled => (p.surface, p.muted),
     };
-    button::Style {
-        background: Some(Background::Color(background)),
+    animated_button_style(
+        p,
+        status,
+        background,
         text_color,
-        border: Border { radius: (p.radius * 0.875).clamp(10.0, 16.0).into(), ..Default::default() },
-        shadow: Default::default(),
-    }
+        Border {
+            radius: button_shape_radius((p.radius * 0.875).clamp(10.0, 16.0)),
+            ..Default::default()
+        },
+    )
 }
 
 fn icon_button_style(p: Palette, status: button::Status, active: bool) -> button::Style {
@@ -5819,12 +9204,29 @@ fn icon_button_style(p: Palette, status: button::Status, active: bool) -> button
             button::Status::Active => p.elevated(),
         }
     };
-    button::Style {
-        background: Some(Background::Color(background)),
-        text_color: p.text,
-        border: Border { radius: 18.0.into(), ..Default::default() },
-        shadow: Default::default(),
-    }
+    animated_button_style(
+        p,
+        status,
+        background,
+        p.text,
+        Border { radius: button_shape_radius(18.0), ..Default::default() },
+    )
+}
+
+fn title_bar_button_style(p: Palette, status: button::Status) -> button::Style {
+    let background = match status {
+        button::Status::Hovered => p.hover(),
+        button::Status::Pressed => p.border,
+        button::Status::Disabled => Color::TRANSPARENT,
+        button::Status::Active => Color::TRANSPARENT,
+    };
+    animated_button_style(
+        p,
+        status,
+        background,
+        p.text,
+        Border { radius: 8.0.into(), ..Default::default() },
+    )
 }
 
 fn option_button_style(p: Palette, status: button::Status, active: bool) -> button::Style {
@@ -5834,12 +9236,16 @@ fn option_button_style(p: Palette, status: button::Status, active: bool) -> butt
         button::Status::Disabled => p.surface,
         button::Status::Active => if active { p.selected() } else { p.elevated() },
     };
-    button::Style {
-        background: Some(Background::Color(background)),
-        text_color: if active { p.accent_soft() } else { p.text },
-        border: Border { radius: p.control_radius().into(), ..Default::default() },
-        shadow: Default::default(),
-    }
+    animated_button_style(
+        p,
+        status,
+        background,
+        if active { p.accent_soft() } else { p.text },
+        Border {
+            radius: button_shape_radius(p.control_radius()),
+            ..Default::default()
+        },
+    )
 }
 
 fn source_button_style(p: Palette, status: button::Status, active: bool) -> button::Style {
@@ -5856,12 +9262,16 @@ fn source_button_style(p: Palette, status: button::Status, active: bool) -> butt
             _ => p.bg,
         }
     };
-    button::Style {
-        background: Some(Background::Color(background)),
-        text_color: if active { p.accent_soft() } else { p.text },
-        border: Border { radius: p.control_radius().into(), ..Default::default() },
-        shadow: Default::default(),
-    }
+    animated_button_style(
+        p,
+        status,
+        background,
+        if active { p.accent_soft() } else { p.text },
+        Border {
+            radius: button_shape_radius(p.control_radius()),
+            ..Default::default()
+        },
+    )
 }
 
 fn track_row_style(p: Palette, status: button::Status, current: bool) -> button::Style {
@@ -5878,12 +9288,16 @@ fn track_row_style(p: Palette, status: button::Status, current: bool) -> button:
             _ => Color::TRANSPARENT,
         }
     };
-    button::Style {
-        background: Some(Background::Color(background)),
-        text_color: if current { p.accent_soft() } else { p.text },
-        border: Border { radius: p.control_radius().into(), ..Default::default() },
-        shadow: Default::default(),
-    }
+    animated_button_style(
+        p,
+        status,
+        background,
+        if current { p.accent_soft() } else { p.text },
+        Border {
+            radius: button_shape_radius(p.control_radius()),
+            ..Default::default()
+        },
+    )
 }
 
 fn text_input_style(p: Palette, status: text_input::Status) -> text_input::Style {
@@ -5926,19 +9340,31 @@ fn volume_slider_style(p: Palette, status: slider::Status) -> slider::Style {
 }
 
 fn seek_slider_style(p: Palette, status: slider::Status) -> slider::Style {
+    seek_slider_style_at(p, status, 1.0)
+}
+
+/// Стиль перемотки с плавной толщиной полосы и появлением ползунка:
+/// `expand` = 0.0 — тонкая компактная линия, 1.0 — раскрытый вид.
+fn seek_slider_style_at(p: Palette, status: slider::Status, expand: f32) -> slider::Style {
+    let expand = if expand.is_finite() { expand.clamp(0.0, 1.0) } else { 0.0 };
     let active = match status {
         slider::Status::Dragged => p.accent_soft(),
         slider::Status::Hovered => p.accent_hover(),
         slider::Status::Active => p.accent,
     };
+    let rail_width = ((2.5 + 4.5 * expand) * p.density).clamp(2.0, 8.0);
+    let handle_radius = 7.0 * expand * p.density;
     slider::Style {
         rail: slider::Rail {
             backgrounds: (Background::Color(active), Background::Color(p.border)),
-            width: 6.0,
-            border: Border { radius: 3.0.into(), ..Default::default() },
+            width: rail_width,
+            border: Border {
+                radius: (rail_width * 0.5).into(),
+                ..Default::default()
+            },
         },
         handle: slider::Handle {
-            shape: slider::HandleShape::Circle { radius: 7.0 },
+            shape: slider::HandleShape::Circle { radius: handle_radius },
             background: Background::Color(Color::WHITE),
             border_width: 0.0,
             border_color: Color::TRANSPARENT,
@@ -5970,26 +9396,26 @@ fn window_opacity_slider_style(
     }
 }
 
-fn switch_style(p: Palette, status: button::Status, enabled: bool) -> button::Style {
-    let background = if enabled {
-        match status {
-            button::Status::Hovered => p.accent_hover(),
-            button::Status::Pressed => p.accent_pressed(),
-            _ => p.accent,
-        }
-    } else {
-        match status {
-            button::Status::Hovered => p.hover(),
-            button::Status::Pressed => p.elevated(),
-            _ => p.border,
-        }
+/// Стиль тумблера с плавной сменой цвета дорожки по положению бегунка.
+fn switch_style(p: Palette, status: button::Status, value: f32) -> button::Style {
+    let off = match status {
+        button::Status::Hovered => p.hover(),
+        button::Status::Pressed => p.elevated(),
+        _ => p.border,
     };
-    button::Style {
-        background: Some(Background::Color(background)),
-        text_color: p.text,
-        border: Border { radius: 15.0.into(), ..Default::default() },
-        shadow: Default::default(),
-    }
+    let on = match status {
+        button::Status::Hovered => p.accent_hover(),
+        button::Status::Pressed => p.accent_pressed(),
+        _ => p.accent,
+    };
+    let background = mix(off, on, value.clamp(0.0, 1.0));
+    animated_button_style(
+        p,
+        status,
+        background,
+        p.text,
+        Border { radius: button_shape_radius(15.0), ..Default::default() },
+    )
 }
 
 /// Приглушённый стиль заблокированного переключателя (например, последнего источника).
@@ -5999,42 +9425,13 @@ fn locked_switch_style(p: Palette, enabled: bool) -> button::Style {
     } else {
         p.border
     };
-    button::Style {
-        background: Some(Background::Color(background)),
-        text_color: p.muted,
-        border: Border { radius: 15.0.into(), ..Default::default() },
-        shadow: Default::default(),
-    }
-}
-
-/// Плавный «глубокий» градиент для режима «Стекло»: цвета активной темы и
-/// мягкое свечение акцентного цвета в верхнем левом углу (в духе Apple Music).
-fn glass_gradient(p: Palette) -> Gradient {
-    let bg = opaque(p.bg);
-    let surface = opaque(p.surface);
-    let accent = opaque(p.accent);
-    // Свечение от акцента в одном углу и плавный переход к глубокому тону темы.
-    let glow = mix(bg, accent, if p.is_light() { 0.30 } else { 0.34 });
-    let middle = mix(bg, surface, if p.is_light() { 0.85 } else { 0.70 });
-    let deep = if p.is_light() {
-        mix(surface, accent, 0.08)
-    } else {
-        mix(bg, Color::BLACK, 0.38)
-    };
-    Gradient::Linear(Linear {
-        // Диагональный угол: градиент идёт от верхнего левого угла к нижнему правому.
-        angle: 0.7_f32.into(),
-        stops: [
-            Some(ColorStop { offset: 0.0, color: glow }),
-            Some(ColorStop { offset: 0.42, color: middle }),
-            Some(ColorStop { offset: 1.0, color: deep }),
-            None,
-            None,
-            None,
-            None,
-            None,
-        ],
-    })
+    animated_button_style(
+        p,
+        button::Status::Disabled,
+        background,
+        p.muted,
+        Border { radius: button_shape_radius(15.0), ..Default::default() },
+    )
 }
 
 fn sidebar_style(p: Palette) -> container::Style {
@@ -6060,12 +9457,31 @@ fn library_style(p: Palette) -> container::Style {
     }
 }
 
-fn player_bar_style(p: Palette) -> container::Style {
+/// Прозрачная подложка нижней зоны плеера: вокруг капсул виден фон окна.
+fn player_dock_style(p: Palette) -> container::Style {
+    container::Style {
+        background: None,
+        text_color: Some(p.text),
+        ..Default::default()
+    }
+}
+
+/// Скруглённая капсула плеера в цветах текущей палитры с учётом «Стекла».
+fn player_capsule_style(p: Palette, radius: f32) -> container::Style {
+    let shadow = if p.glass {
+        Shadow::default()
+    } else {
+        Shadow {
+            color: Color { a: 0.12, ..Color::BLACK },
+            offset: iced::Vector::new(0.0, 4.0),
+            blur_radius: 16.0,
+        }
+    };
     container::Style {
         background: Some(Background::Color(p.surface)),
         text_color: Some(p.text),
-        border: p.glass_border(0.0),
-        ..Default::default()
+        border: p.content_border(radius),
+        shadow,
     }
 }
 

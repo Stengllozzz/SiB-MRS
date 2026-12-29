@@ -16,7 +16,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rodio::source::SeekError;
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 
-use crate::cache;
 use crate::models::{PlayerStatus, RepeatMode, Track};
 use crate::providers;
 
@@ -73,11 +72,6 @@ pub enum AudioCommand {
     Seek(f32),
     /// Установить громкость от 0.0 до 1.0.
     SetVolume(f32),
-    /// Включить/выключить дисковый кэш аудио и задать лимит в мегабайтах.
-    SetCacheSettings {
-        enabled: bool,
-        limit_mb: u64,
-    },
 }
 
 /// События, которые аудиопоток отправляет интерфейсу.
@@ -199,8 +193,6 @@ fn audio_loop(
         prefetch_seq: 0,
         prefetch_cache: None,
         active_prefetch: None,
-        cache_enabled: true,
-        cache_limit_mb: 1024,
     };
 
     // Сразу сообщаем UI начальное состояние (в том числе громкость).
@@ -327,18 +319,10 @@ impl StreamingBuffer {
         segments: Vec<String>,
         prefetched_segments: usize,
         cancel: CancelToken,
-        cache_target: Option<(Track, u64)>,
     ) -> Self {
         let total = segments.len();
         let prefetched = prefetched_segments.min(total);
         let finished = prefetched >= total;
-
-        // Если все сегменты уже были предзагружены, сразу сохраняем готовый трек.
-        if finished && !cancelled(&cancel) {
-            if let Some((track, limit_mb)) = &cache_target {
-                cache::save_audio_cache(track, &initial_bytes, *limit_mb);
-            }
-        }
 
         let shared = Arc::new((
             Mutex::new(StreamState {
@@ -357,12 +341,7 @@ impl StreamingBuffer {
             let spawn_result = thread::Builder::new()
                 .name("rust-music-player-hls".to_string())
                 .spawn(move || {
-                    stream_hls_segments(
-                        shared_for_thread,
-                        remaining,
-                        token_for_thread,
-                        cache_target,
-                    )
+                    stream_hls_segments(shared_for_thread, remaining, token_for_thread)
                 });
             if let Err(error) = spawn_result {
                 let (lock, condvar) = &*shared;
@@ -382,7 +361,6 @@ fn stream_hls_segments(
     shared: Arc<(Mutex<StreamState>, Condvar)>,
     segments: Vec<String>,
     cancel: CancelToken,
-    cache_target: Option<(Track, u64)>,
 ) {
     for segment in segments {
         if cancelled(&cancel) {
@@ -410,24 +388,10 @@ fn stream_hls_segments(
         }
     }
 
-    let cached_audio = {
-        let (lock, condvar) = &*shared;
-        let mut state = lock.lock().unwrap_or_else(|poison| poison.into_inner());
-        state.finished = true;
-        condvar.notify_all();
-        // Сохраняем на диск только полностью успешно загруженный и не отменённый поток.
-        match cache_target {
-            Some((track, limit_mb))
-                if state.error.is_none() && !cancelled(&cancel) && !state.data.is_empty() =>
-            {
-                Some((track, limit_mb, state.data.clone()))
-            }
-            _ => None,
-        }
-    };
-    if let Some((track, limit_mb, data)) = cached_audio {
-        cache::save_audio_cache(&track, &data, limit_mb);
-    }
+    let (lock, condvar) = &*shared;
+    let mut state = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+    state.finished = true;
+    condvar.notify_all();
 }
 
 impl Read for StreamingBuffer {
@@ -654,7 +618,6 @@ fn build_hls_buffer(
     url: &str,
     cancel: &CancelToken,
     prefetched: Option<(Vec<String>, Vec<u8>, usize)>,
-    cache_target: Option<(Track, u64)>,
 ) -> Result<StreamingBuffer, String> {
     let (segments, initial_bytes, prefetched_segments) = match prefetched {
         Some((segments, initial_bytes, prefetched_segments)) => {
@@ -672,27 +635,17 @@ fn build_hls_buffer(
         segments,
         prefetched_segments,
         Arc::clone(cancel),
-        cache_target,
     ))
 }
 
-/// Загружает трек в фоновом потоке: локальный путь, дисковый кэш, прямой поток или HLS.
+/// Загружает трек в фоновом потоке: локальный путь, прямой поток или HLS.
 fn load_track_audio(
     mut track: Track,
     prefetched: Option<PrefetchPayload>,
     cancel: CancelToken,
-    cache_enabled: bool,
-    cache_limit_mb: u64,
 ) -> Result<LoadedAudio, String> {
     if cancelled(&cancel) {
         return Err(CANCELLED_MESSAGE.to_string());
-    }
-
-    // Прослушанный сетевой трек уже на диске — запускаем его без обращения к API.
-    if cache_enabled && track.provider != "local" {
-        if let Some(bytes) = cache::load_audio_cache(&track) {
-            return Ok(LoadedAudio::Direct(bytes));
-        }
     }
 
     // Для онлайн-источников сначала получаем прямую ссылку на поток.
@@ -717,9 +670,7 @@ fn load_track_audio(
                 }) => Some((segments, initial_bytes, prefetched_segments)),
                 _ => None,
             };
-            let cache_target = cache_enabled
-                .then(|| (track.clone(), cache_limit_mb.max(1)));
-            let buffer = build_hls_buffer(url, &cancel, cached, cache_target)?;
+            let buffer = build_hls_buffer(url, &cancel, cached)?;
             if cancelled(&cancel) {
                 return Err(CANCELLED_MESSAGE.to_string());
             }
@@ -741,10 +692,6 @@ fn load_track_audio(
             };
             if cancelled(&cancel) {
                 return Err(CANCELLED_MESSAGE.to_string());
-            }
-            // Полностью скачанный сетевой трек сохраняем для мгновенного повтора.
-            if cache_enabled && track.provider != "local" {
-                cache::save_audio_cache(&track, &bytes, cache_limit_mb.max(1));
             }
             Ok(LoadedAudio::Direct(bytes))
         }
@@ -960,10 +907,6 @@ struct AudioWorker {
     prefetch_cache: Option<PrefetchCacheEntry>,
     /// Активная фоновая предзагрузка.
     active_prefetch: Option<ActivePrefetch>,
-    /// Включено ли сохранение прослушанных треков на диск.
-    cache_enabled: bool,
-    /// Лимит дискового кэша аудио в мегабайтах.
-    cache_limit_mb: u64,
 }
 
 /// Начальное ненулевое зерно генератора случайных чисел.
@@ -1066,11 +1009,6 @@ impl AudioWorker {
             AudioCommand::Seek(position) => self.seek(position),
             AudioCommand::SetVolume(volume) => {
                 self.set_volume(volume);
-                Ok(())
-            }
-            AudioCommand::SetCacheSettings { enabled, limit_mb } => {
-                self.cache_enabled = enabled;
-                self.cache_limit_mb = limit_mb.max(1);
                 Ok(())
             }
         };
@@ -1316,9 +1254,7 @@ impl AudioWorker {
             .get(index)
             .cloned()
             .ok_or_else(|| "Трек отсутствует в плейлисте.".to_string())?;
-        // Уже прослушанный трек есть на диске — запускаем мгновенно, без дебаунса.
-        let cached = self.cache_enabled && cache::has_audio_cache(&track);
-        self.select_track(track, Some(index), debounce && !cached)
+        self.select_track(track, Some(index), debounce)
     }
 
     /// Запускает загрузчик трека в фоновом потоке (используя кэш предзагрузки).
@@ -1346,14 +1282,11 @@ impl AudioWorker {
             token: Arc::clone(&token),
         });
 
-        let cache_enabled = self.cache_enabled;
-        let cache_limit_mb = self.cache_limit_mb;
         let tx = self.internal_tx.clone();
         let spawn_result = thread::Builder::new()
             .name("rust-music-player-loader".to_string())
             .spawn(move || {
-                let result =
-                    load_track_audio(track, prefetched, token, cache_enabled, cache_limit_mb);
+                let result = load_track_audio(track, prefetched, token);
                 let _ = tx.send(LoopEvent::PlayReady { load_id, result });
             });
         if let Err(error) = spawn_result {
@@ -1411,7 +1344,6 @@ impl AudioWorker {
             .as_ref()
             .map(|track| track.title.clone())
             .unwrap_or_default();
-        let current_track = self.current_track.clone();
 
         let source = match loaded {
             LoadedAudio::Local(track) => {
@@ -1430,20 +1362,9 @@ impl AudioWorker {
                 PlaybackSource::Local(decoder)
             }
             LoadedAudio::Direct(bytes) => {
-                let decoder = match Decoder::new(Cursor::new(bytes)) {
-                    Ok(decoder) => decoder,
-                    Err(error) => {
-                        // Битый файл кэша удаляем, чтобы при следующем запуске скачать заново.
-                        if let Some(track) = current_track.as_ref() {
-                            if track.provider != "local" {
-                                cache::remove_audio_cache(track);
-                            }
-                        }
-                        return Err(format!(
-                            "Не удалось декодировать сетевой трек «{title}»: {error}"
-                        ));
-                    }
-                };
+                let decoder = Decoder::new(Cursor::new(bytes)).map_err(|error| {
+                    format!("Не удалось декодировать сетевой трек «{title}»: {error}")
+                })?;
                 PlaybackSource::Remote(decoder)
             }
             LoadedAudio::Hls(buffer) => {
@@ -1481,8 +1402,7 @@ impl AudioWorker {
             }
         };
         let selected = self.playlist[index].clone();
-        let cached = self.cache_enabled && cache::has_audio_cache(&selected);
-        self.select_track(selected, Some(index), !cached)
+        self.select_track(selected, Some(index), true)
     }
 
     /// Кнопка Next: использует предзагруженный `upcoming_index` (с дебаунсом).
@@ -1538,11 +1458,7 @@ impl AudioWorker {
         if track.provider == "local" && track.url.is_none() {
             return;
         }
-        // Трек уже лежит в дисковом кэше — сеть для него не нужна.
-        if self.cache_enabled && cache::has_audio_cache(&track) {
-            return;
-        }
-        // Этот трек уже в кэше или уже загружается в фоне.
+        // Этот трек уже в кэше предзагрузки или уже загружается в фоне.
         if let Some(cache) = &self.prefetch_cache {
             if cache.track.same_as(&track) {
                 return;
